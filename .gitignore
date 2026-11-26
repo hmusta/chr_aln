@@ -75,3 +75,5 @@ scratch/
 scripts/__pycache__/
 scripts/compute_edit_distance
 scripts/syri_to_cigar
+scripts/bigbed_to_cigar
+scripts/cigar_inversions
