@@ -115,6 +115,8 @@ struct Totals {
     int64_t matches = 0;
     int64_t length_short_indels_a = 0;
     int64_t length_short_indels_b = 0;
+    int64_t n_short_indels_a = 0;
+    int64_t n_short_indels_b = 0;
     int64_t nchrom = 0;
 };
 
@@ -141,6 +143,7 @@ void process(const std::string &ref_fname, const std::string &qry_fname,
 
     int64_t length = 0, length_q = 0;
     int64_t short_indels_a = 0, short_indels_b = 0;
+    int64_t n_short_indels_a = 0, n_short_indels_b = 0;
     int64_t dist = 0, cur_id = 0, cur_matches = 0;
     int64_t cur_diag = 0, max_diag = 0;
     int64_t ref_N = 0, qry_N = 0;
@@ -163,8 +166,10 @@ void process(const std::string &ref_fname, const std::string &qry_fname,
             const int64_t n = count_N(std::string_view(qry_seq).substr(length_q, cur_num));
             if (std::abs(cur_diag) > std::abs(max_diag))
                 max_diag = cur_diag;
-            if (cur_num - n <= indel_length_cutoff)
+            if (cur_num - n <= indel_length_cutoff) {
                 short_indels_b += cur_num - n;
+                ++n_short_indels_b;
+            }
             qry_N += n;
             length_q += cur_num;
         } else if (c == 'D') {
@@ -172,8 +177,10 @@ void process(const std::string &ref_fname, const std::string &qry_fname,
             const int64_t n = count_N(std::string_view(ref_seq).substr(length, cur_num));
             if (std::abs(cur_diag) > std::abs(max_diag))
                 max_diag = cur_diag;
-            if (cur_num - n <= indel_length_cutoff)
+            if (cur_num - n <= indel_length_cutoff) {
                 short_indels_a += cur_num - n;
+                ++n_short_indels_a;
+            }
             ref_N += n;
             length += cur_num;
         } else if (c == 'M' || c == '=' || c == 'X') {
@@ -284,7 +291,9 @@ void process(const std::string &ref_fname, const std::string &qry_fname,
     totals->id += cur_id;
     totals->matches += cur_matches;
     totals->length_short_indels_a += cur_matches + short_indels_a;
+    totals->n_short_indels_a += n_short_indels_a;
     totals->length_short_indels_b += cur_matches + short_indels_b;
+    totals->n_short_indels_b += n_short_indels_b;
     ++totals->nchrom;
 }
 
@@ -312,7 +321,7 @@ int main(int argc, char **argv) {
                                                    totals.length_short_indels_b);
             const int64_t maxlen_nolong = std::max(totals.length_short_indels_a,
                                                    totals.length_short_indels_b);
-            std::printf("HG002\t%lld->%lld\t%lld->%lld\t%lld\t%.2f-%.2f\t%.2f-%.2f\t%.2f\t%.2f-%.2f\n",
+            std::printf("HG002\t%lld->%lld\t%lld->%lld\t%lld\t%.2f-%.2f\t%.2f-%.2f\t%.2f\t%.2f-%.2f\t%.2f,%.2f\n",
                         (long long)totals.full_length_a, (long long)totals.length_a,
                         (long long)totals.full_length_b, (long long)totals.length_b,
                         (long long)totals.id,
@@ -322,7 +331,10 @@ int main(int argc, char **argv) {
                         100.0 * double(totals.matches) / double(minlen),
                         100.0 * double(totals.id) / double(totals.matches),
                         100.0 * double(totals.id) / double(maxlen_nolong),
-                        100.0 * double(totals.id) / double(minlen_nolong));
+                        100.0 * double(totals.id) / double(minlen_nolong),
+                        static_cast<double>(totals.length_short_indels_a - totals.matches) / totals.n_short_indels_a,
+                        static_cast<double>(totals.length_short_indels_b - totals.matches) / totals.n_short_indels_b
+                    );
         }
     } catch (const std::exception &e) {
         std::cerr << "error: " << e.what() << std::endl;

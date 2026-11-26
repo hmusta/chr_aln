@@ -1,7 +1,7 @@
 CXX ?= g++
 CXXFLAGS ?= -std=c++20 -O3 -Wall -Wextra
 
-BINARIES := compute_edit_distance syri_to_cigar bigbed_to_cigar
+BINARIES := compute_edit_distance syri_to_cigar bigbed_to_cigar cigar_inversions
 
 all: $(BINARIES)
 

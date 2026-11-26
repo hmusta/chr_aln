@@ -38,12 +38,13 @@ inline std::pair<std::string, std::string> read_fasta(std::istream &fin) {
 }
 
 inline std::vector<Ranges> read_mummer(std::istream &fin,
-                                       std::string &target,
-                                       std::string &theader,
-                                       std::string &query,
-                                       std::string &qheader,
-                                       std::string &query_rc,
+                                       const SeqIndex &target_idx,
+                                       const std::string &theader,
+                                       const std::string &query,
+                                       const std::string &qheader,
+                                       const std::string &query_rc,
                                        SOffset min_len) {
+    std::string_view target = target_idx.seq;
     std::vector<Ranges> output;
     std::string line;
     size_t line_number = 0;
@@ -102,8 +103,11 @@ inline std::vector<Ranges> read_mummer(std::istream &fin,
 
             Ranges range(rbegin, rend, false, qbegin, qend, qrc);
             assert(range.check_equal(target, query, query_rc));
+            std::string_view target_w = range.get_seq_from_target(target);
+            // std::string target_w_rc = reverse_complement(target_w);
+            // range.set_entropy(target_w);
+            range.entropy = target_idx.get_entropy(target_w);
             #ifdef NDEBUG
-            std::ignore = target;
             std::ignore = query;
             std::ignore = query_rc;
             #endif

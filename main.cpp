@@ -45,15 +45,18 @@ int main(int argc, char** argv) {
     std::ifstream fint(argv[1]);
     auto [target, theader] = read_fasta(fint);
     fint.close();
+    SeqIndex target_idx(target);
 
     assert(argc > 2);
     std::ifstream finq(argv[2]);
     auto [query, qheader] = read_fasta(finq);
     finq.close();
+    SeqIndex query_idx(query);
 
     Diag target_diag = static_cast<ssize_t>(target.size()) - static_cast<ssize_t>(query.size());
 
-    ScoreModel score_model(1, -9, -16, -2, -41, -1, -41, 0);
+    ScoreModel score_model(1, -9, -16, -2, -41, -1, -82, 0);
+    // ScoreModel score_model(0.005, 0.007, 0.02, 26);
 
     double exp_mismatch_frac_between_mum_bp = 0.01;
     SOffset max_gap = max_offset;
@@ -83,6 +86,7 @@ int main(int argc, char** argv) {
     // size_t long_seq_length_cutoff = std::numeric_limits<SOffset>::max();
 
     SOffset heuristics_length_cutoff = long_seq_length_cutoff;
+    SOffset reseed_length_cutoff = long_seq_length_cutoff / 10;
     // SOffset heuristics_length_cutoff = std::numeric_limits<SOffset>::max();
 
     if (max_dist < std::numeric_limits<SOffset>::max()) {
@@ -100,6 +104,7 @@ int main(int argc, char** argv) {
     Offset long_indel_cutoff = 25;
 
     auto query_rc = reverse_complement(query);
+    SeqIndex query_rc_idx(query_rc);
 
     std::cout << "Aligning: " << theader << " " << target.size() << " -> " << qheader
               << " " << query.size() << "\t" << target_diag << "\n";
@@ -129,19 +134,23 @@ int main(int argc, char** argv) {
                                 &heuristics_length_cutoff](SOffset qlen, SOffset tlen) -> bool {
         return !force_less_heuristics && (qlen + tlen > heuristics_length_cutoff);
     };
+    auto check_if_reseed_heuristics = [&force_less_heuristics,
+                                &reseed_length_cutoff](SOffset qlen, SOffset tlen) -> bool {
+        return !force_less_heuristics && (qlen + tlen > reseed_length_cutoff);
+    };
 
     std::cout << "Parsing MUMmer\n";
     assert(argc > 3);
     std::ifstream finn(argv[3]);
 
-    auto mummer_ranges = read_mummer(finn, target, theader, query, qheader, query_rc, k);
+    auto mummer_ranges = read_mummer(finn, target_idx, theader, query, qheader, query_rc, k);
     finn.close();
 
     auto [min_mum_length, total_mum_length] = std::accumulate(
             mummer_ranges.begin(), mummer_ranges.end(),
             std::make_pair<SOffset, SOffset>(std::numeric_limits<SOffset>::max(), 0),
             [](auto&& acc, const auto& range) {
-                const auto& [rbegin, rend, rrc, qbegin, qend, qrc, left_trim, right_trim]
+                const auto& [rbegin, rend, rrc, qbegin, qend, qrc, left_trim, right_trim, entropy]
                         = range;
                 assert(rend >= rbegin);
                 assert(rend - rbegin == qend - qbegin);
@@ -158,14 +167,20 @@ int main(int argc, char** argv) {
         throw std::runtime_error("Min. MUM length too short");
     }
 
-    ChainScoreModel chain_score_model(min_mum_length, score_model.gap_switch, exp_mismatch_frac_between_mum_bp, max_gap);
+    ScoreModel score_model_log(0.005, 0.007, 0.02, 26);
+    ChainScoreModel chain_score_model(score_model_log, min_mum_length, max_gap);
     std::cout << chain_score_model << "\n";
+
+    ChainScoreModel local_chain_score_model = min_mum_length != k
+        ? ChainScoreModel(score_model_log, k, max_gap)
+        : chain_score_model;
+    std::cout << local_chain_score_model << "\n";
 
     bool is_rc = false;
 
     std::cout << "Chaining " << mummer_ranges.size() << " MUMs\n";
     auto [best_chain, chain_score]
-            = chain_ranges(target, query, query_rc, mummer_ranges, chain_score_model,
+            = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, mummer_ranges, chain_score_model,
                            check_inversions, nthreads_chaining,
                            true /* show_progress */);
 
@@ -173,7 +188,7 @@ int main(int argc, char** argv) {
         auto rc_mummer_ranges = rc_ranges(mummer_ranges, query.size());
         std::cout << "Chaining " << rc_mummer_ranges.size() << " rev-comp MUMs\n";
         auto [best_chain_rc, chain_score_rc]
-                = chain_ranges(target, query_rc, query, rc_mummer_ranges, chain_score_model,
+                = chain_ranges(target_idx, query_rc_idx, query_idx, target, query_rc, query, rc_mummer_ranges, chain_score_model,
                                check_inversions, nthreads_chaining,
                                true /* show_progress */);
 
@@ -182,6 +197,7 @@ int main(int argc, char** argv) {
                     << chain_score << "\n";
             is_rc = true;
             std::swap(query_rc, query);
+            std::swap(query_rc_idx, query_idx);
             std::swap(chain_score_rc, chain_score);
             std::swap(best_chain_rc, best_chain);
             std::swap(rc_mummer_ranges, mummer_ranges);
@@ -195,12 +211,27 @@ int main(int argc, char** argv) {
 
     auto [inv_starts, inv_ends] = compute_invs(target, query, query_rc, best_chain);
 
-    reseed_large_gaps(target, query, query_rc,
-                      score_model,
+    auto print = [&]() {
+        std::ofstream chain_fout(chain_out);
+        if (chain_fout) {
+            print_chain(chain_fout, theader, target, qheader, query, best_chain, chain_score);
+        } else {
+            std::cerr << "ERROR: unable to open " << chain_out << " for writing" << std::endl;
+            throw std::runtime_error("Failed to open chain output file");
+        }
+    };
+
+    print();
+
+    reseed_large_gaps(target_idx, query_idx, query_rc_idx,
+                      local_chain_score_model,
                       best_chain,
                       inv_starts, inv_ends,
-                      k, check_if_heuristics,
-                      max_gap, exp_mismatch_frac_between_mum_bp,
+                      k,
+                    //   check_if_heuristics,
+                      check_if_reseed_heuristics,
+                    //   max_gap,
+                      exp_mismatch_frac_between_mum_bp,
                       check_inversions, nthreads_chaining,
                       true /* show_progress */,
                       false /* show_progress_per_chaining */);
@@ -234,15 +265,7 @@ int main(int argc, char** argv) {
     assert(extra_seeds.size() == best_chain.size());
 
     assert(best_chain.size() > 2);
-    {
-        std::ofstream chain_fout(chain_out);
-        if (chain_fout) {
-            print_chain(chain_fout, theader, target, qheader, query, best_chain, chain_score);
-        } else {
-            std::cerr << "ERROR: unable to open " << chain_out << " for writing" << std::endl;
-            throw std::runtime_error("Failed to open chain output file");
-        }
-    }
+    print();
 
     auto [max_diag, target_abs_diag]
             = compute_diag(target, query, query_rc, best_chain, inv_starts, inv_ends);
@@ -268,51 +291,64 @@ int main(int argc, char** argv) {
             auto [qorientation_last, query_w, target_w, mum_length, qi, ti, exact_match_length]
                     = extract_gap_seqs_continue(target, query, query_rc, best_chain, i);
 
-            if (query_w.size() != target_w.size()) {
+            auto score_cigar_opt = hamming_distance(
+                query_w, target_w, score_model,
+                [&](Score, char, SOffset, SOffset nmismatch) { return nmismatch >= larger_gap_cutoff; }
+            );
+
+            if (score_cigar_opt) {
+                local_score = score_cigar_opt->first;
+                local_cigar = std::move(score_cigar_opt->second);
+            } else {
                 larger_gaps.emplace_back(i);
                 continue;
             }
 
+            // if (query_w.size() != target_w.size()) {
+            //     larger_gaps.emplace_back(i);
+            //     continue;
+            // }
+
             SOffset qlen = query_w.size();
             SOffset rlen = target_w.size();
-            SOffset num = 0;
-            SOffset nmismatch = 0;
-            char last_op = N_OP;
-            for (size_t j = 0; j < query_w.size(); ++j) {
-                char cur_op = EQ_OP;
-                if (query_w[j] == 'N' || target_w[j] == 'N') {
-                    cur_op = MATCH_OP;
-                } else if (query_w[j] != target_w[j]) {
-                    cur_op = NEQ_OP;
-                }
-                if (cur_op != last_op) {
-                    if (num) {
-                        assert(last_op != N_OP);
-                        nmismatch += last_op == NEQ_OP ? num : 0;
-                        if (nmismatch >= larger_gap_cutoff) {
-                            num = 0;
-                            break;
-                        }
-                        local_score += (last_op == NEQ_OP ? score_model.mismatch_s : score_model.match_s) * num;
-                        local_cigar.push(last_op, num);
-                        num = 0;
-                    }
-                    last_op = cur_op;
-                }
-                ++num;
-            }
-            if (num) {
-                assert(last_op != N_OP);
-                nmismatch += last_op == NEQ_OP ? num : 0;
-                local_score += (last_op == NEQ_OP ? score_model.mismatch_s : score_model.match_s) * num;
-                local_cigar.push(last_op, num);
-            }
-            if (nmismatch >= larger_gap_cutoff) {
-                local_score = 0;
-                local_cigar.clear();
-                larger_gaps.emplace_back(i);
-                continue;
-            }
+            // SOffset num = 0;
+            // SOffset nmismatch = 0;
+            // char last_op = N_OP;
+            // for (size_t j = 0; j < query_w.size(); ++j) {
+            //     char cur_op = EQ_OP;
+            //     if (query_w[j] == 'N' || target_w[j] == 'N') {
+            //         cur_op = MATCH_OP;
+            //     } else if (query_w[j] != target_w[j]) {
+            //         cur_op = NEQ_OP;
+            //     }
+            //     if (cur_op != last_op) {
+            //         if (num) {
+            //             assert(last_op != N_OP);
+            //             nmismatch += last_op == NEQ_OP ? num : 0;
+            //             if (nmismatch >= larger_gap_cutoff) {
+            //                 num = 0;
+            //                 break;
+            //             }
+            //             local_score += (last_op == NEQ_OP ? score_model.mismatch_s : score_model.match_s) * num;
+            //             local_cigar.push(last_op, num);
+            //             num = 0;
+            //         }
+            //         last_op = cur_op;
+            //     }
+            //     ++num;
+            // }
+            // if (num) {
+            //     assert(last_op != N_OP);
+            //     nmismatch += last_op == NEQ_OP ? num : 0;
+            //     local_score += (last_op == NEQ_OP ? score_model.mismatch_s : score_model.match_s) * num;
+            //     local_cigar.push(last_op, num);
+            // }
+            // if (nmismatch >= larger_gap_cutoff) {
+            //     local_score = 0;
+            //     local_cigar.clear();
+            //     larger_gaps.emplace_back(i);
+            //     continue;
+            // }
 
             if (exact_match_length) {
                 local_score += exact_match_length * score_model.match_s;
@@ -425,6 +461,10 @@ int main(int argc, char** argv) {
 
             bool use_heuristics = false;
             bool to_print = false;
+            bool is_one_big_indel = false;
+            Score one_big_indel = 0;
+            Score two_small_indels = 0;
+            bool large_gap = false;
 
             auto print = [&]() {
                 // TODO: disabled for now
@@ -442,6 +482,8 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> print_lock(mu);
                 std::cout << "Continue run: i: " << i << " / " << best_chain.size() << "\t"
                            << "h: " << use_heuristics << "\t"
+                           << "i: " << is_one_big_indel << " (" << one_big_indel << "," << two_small_indels << ")\t"
+                           << "g: " << large_gap << "\t"
                            << "o: " << qorientation_last << "\t"
                 //           << ti - prev_exact_match_length + 1 << ":"
                 //           << qi - prev_exact_match_length + 1 << " ("
@@ -471,9 +513,22 @@ int main(int argc, char** argv) {
                 local_cigar.push(TARGET_CONSUME_OP, target_w.size());
                 gap_length = target_w.size();
             } else {
+                SOffset min_len = std::min(query_w.size(), target_w.size());
+                SOffset max_len = std::max(query_w.size(), target_w.size());
+                Score mismatches = min_len * score_model.mismatch_s;
+                Score matches = min_len * score_model.match_s;
+                SOffset indel_len = max_len - min_len;
+                Score big_indel_score = score_model.get_gap_score(indel_len);
+
+                one_big_indel = mismatches + big_indel_score;
+                two_small_indels = matches + (indel_len > 0 ? score_model.get_gap_score(1) + score_model.get_gap_score(indel_len - 1) : 0);
+                is_one_big_indel = query_w.size() != target_w.size() && (one_big_indel >= two_small_indels);
+
                 use_heuristics = check_if_heuristics(query_w.size(), target_w.size());
+                large_gap = has_large_gap(query_w, target_w);
 
                 to_print = (use_heuristics
+                            || is_one_big_indel
                             || std::max(query_w.size(), target_w.size())
                                     > long_seq_length_cutoff);
 
@@ -483,13 +538,50 @@ int main(int argc, char** argv) {
                 if (to_print)
                     print();
 
-                if (has_large_gap(query_w, target_w)) {
+                if (large_gap) {
                     auto aligner
                             = make_aligner(score_model, use_heuristics ? heuristics_model : main_model);
 
                     auto [cigar, aln_score] = run_alignment_gaps(*aligner, query_w, target_w, score_model);
                     local_score += aln_score;
                     local_cigar.insert(local_cigar.end(), std::make_move_iterator(cigar.begin()), std::make_move_iterator(cigar.end()));
+                } else if (is_one_big_indel) {
+                    // some mismatches with a long indel
+                    auto [match_score, indel_insert_point] = place_indel(query_w, target_w, score_model);
+                    local_score += match_score + big_indel_score;
+
+                    if (indel_insert_point > 0) {
+                        auto hamming_begin = hamming_distance(
+                            query_w.substr(0, indel_insert_point),
+                            target_w.substr(0, indel_insert_point),
+                            score_model
+                        );
+                        assert(hamming_begin);
+                        local_cigar.insert(
+                            local_cigar.end(),
+                            std::make_move_iterator(hamming_begin->second.begin()),
+                            std::make_move_iterator(hamming_begin->second.end())
+                        );
+                    }
+
+                    local_cigar.push(
+                        query_w.size() > target_w.size() ? QUERY_CONSUME_OP : TARGET_CONSUME_OP,
+                        indel_len
+                    );
+
+                    if (indel_insert_point < min_len) {
+                        size_t end_aln_begin = min_len - indel_insert_point;
+                        auto hamming_end = hamming_distance(
+                            query_w.substr(query_w.size() - end_aln_begin),
+                            target_w.substr(target_w.size() - end_aln_begin),
+                            score_model
+                        );
+                        local_cigar.insert(
+                            local_cigar.end(),
+                            std::make_move_iterator(hamming_end->second.begin()),
+                            std::make_move_iterator(hamming_end->second.end())
+                        );
+                    }
                 } else if (use_heuristics) {
                     auto aligner
                             = make_aligner(score_model, main_model);
@@ -616,10 +708,13 @@ int main(int argc, char** argv) {
             assert(query_w_1.size() == query_w_2.size());
             assert(query_rc_w_1.size() == query_rc_w_2.size());
 
-            bool use_heuristics = check_if_heuristics(
-                std::max(query_w_1.size(), query_rc_w_1.size()) + std::max(query_w_2.size(), query_rc_w_2.size()),
-                target_w_1.size() + target_w_2.size()
-            );
+            bool use_heuristics =
+                (target_w_1.size() || target_w_2.size())
+                && (query_w_1.size() || query_rc_w_1.size())
+                && check_if_heuristics(
+                    std::max(query_w_1.size(), query_rc_w_1.size()) + std::max(query_w_2.size(), query_rc_w_2.size()),
+                    target_w_1.size() + target_w_2.size()
+                );
 
             bool to_print = true;
 
@@ -633,7 +728,7 @@ int main(int argc, char** argv) {
                 {
                     assert(i);
                     const auto& [rbegin, rend, rorientation, qbegin, qend, qorientation,
-                                 left_trim, right_trim] = best_chain[i - 1];
+                                 left_trim, right_trim, entropy] = best_chain[i - 1];
                     assert(rend - rbegin == qend - qbegin);
                     prev_exact_match_length = rend - rbegin;
                     ti = rend;
@@ -642,7 +737,7 @@ int main(int argc, char** argv) {
                 {
                     assert(j);
                     const auto& [rbegin, rend, rorientation, qbegin, qend, qorientation,
-                                 left_trim, right_trim] = best_chain[j];
+                                 left_trim, right_trim, entropy] = best_chain[j];
                     next_exact_match_length = rend - rbegin;
                     rend_next = rend;
                     qend_next = qend;
@@ -668,8 +763,6 @@ int main(int argc, char** argv) {
             if (to_print)
                 print();
 
-            auto aligner = make_aligner(score_model, main_model);
-
             auto &r_consumed_1 = nref[i];
             auto &r_consumed_2 = nref[j];
 
@@ -687,39 +780,73 @@ int main(int argc, char** argv) {
             auto &q_consumed_1 = nquery[i];
             auto &q_consumed_2 = nquery[j];
 
-            SOffset inv_len;
-            SOffset inv_len_r;
+            SOffset full_inv_len = 0;
+            SOffset full_inv_len_r = 0;
 
-            std::tie(score_1, cigar_1, r_consumed_1, q_consumed_1, inv_length_1, inv_length_r_1,
-                     score_2, cigar_2, r_consumed_2, q_consumed_2, inv_length_2, inv_length_r_2,
-                     inv_len, inv_len_r)
-                = run_alignment(*aligner, score_model,
-                                query, query_rc, target,
-                                query_w_1, query_rc_w_1, target_w_1,
-                                query_w_2, query_rc_w_2, target_w_2,
-                                heuristics_length_cutoff,
-                                use_heuristics ? min_wavefront_length : max_diag_width,
-                                use_heuristics ? max_dist : max_offset);
+            if (query_w_1.empty() && query_rc_w_1.empty() && target_w_1.empty() && target_w_2.empty()) {
+                full_inv_len = query_rc_w_2.begin() - query_w_1.end();
+                full_inv_len_r = target_w_2.begin() - target_w_1.end();
+                assert(full_inv_len > 0);
+                assert(full_inv_len_r > 0);
+            } else if (query_w_1.empty() && query_rc_w_1.empty()) {
+                r_consumed_1 = target_w_1.size();
+                score_1 = score_model.get_gap_score(r_consumed_1);
+                cigar_1 = Cigar(TARGET_CONSUME_OP, r_consumed_1);
 
-            r_consumed_1 += eml_1;
-            r_consumed_2 += eml_2;
-            q_consumed_1 += eml_1;
-            q_consumed_2 += eml_2;
+                r_consumed_2 = target_w_2.size();
+                score_2 = score_model.get_gap_score(r_consumed_2);
+                cigar_2 = Cigar(TARGET_CONSUME_OP, r_consumed_2);
 
-            score_1 += (score_model.match_s + score_model.inv_ext_s) * eml_1;
-            score_2 += score_model.match_s * eml_2;
+                full_inv_len = query_rc_w_2.begin() - query_w_1.end();
+                full_inv_len_r = target_w_2.begin() - target_w_1.end();
+                assert(full_inv_len > 0);
+                assert(full_inv_len_r > 0);
+            } else if (target_w_1.empty() && target_w_2.empty()) {
+                q_consumed_1 = query_w_1.size();
+                score_1 = score_model.get_gap_score(q_consumed_1);
+                cigar_1 = Cigar(QUERY_CONSUME_OP, q_consumed_1);
 
-            inv_length_1 += eml_1;
-            assert(inv_len >= inv_length_1 + inv_length_2);
+                q_consumed_2 = query_rc_w_2.size();
+                score_2 = score_model.get_gap_score(q_consumed_2);
+                cigar_2 = Cigar(QUERY_CONSUME_OP, q_consumed_2);
 
-            inv_length_r_1 += eml_1;
-            assert(inv_len_r >= inv_length_r_1 + inv_length_r_2);
+                full_inv_len = query_rc_w_2.begin() - query_w_1.end();
+                full_inv_len_r = target_w_2.begin() - target_w_1.end();
+                assert(full_inv_len > 0);
+                assert(full_inv_len_r > 0);
+            } else {
+                auto aligner = make_aligner(score_model, main_model);
 
-            if (eml_1)
+                std::tie(score_1, cigar_1, r_consumed_1, q_consumed_1, inv_length_1, inv_length_r_1,
+                        score_2, cigar_2, r_consumed_2, q_consumed_2, inv_length_2, inv_length_r_2,
+                        full_inv_len, full_inv_len_r)
+                    = run_alignment(*aligner, score_model,
+                                    query, query_rc, target,
+                                    query_w_1, query_rc_w_1, target_w_1,
+                                    query_w_2, query_rc_w_2, target_w_2,
+                                    heuristics_length_cutoff,
+                                    use_heuristics ? min_wavefront_length : max_diag_width,
+                                    use_heuristics ? max_dist : max_offset);
+            }
+
+            if (eml_1) {
+                r_consumed_1 += eml_1;
+                q_consumed_1 += eml_1;
+                score_1 += (score_model.match_s + score_model.inv_ext_s) * eml_1;
+                inv_length_1 += eml_1;
+                inv_length_r_1 += eml_1;
                 cigar_1.push(EQ_OP, eml_1);
+            }
 
-            if (eml_2)
+            assert(full_inv_len >= inv_length_1 + inv_length_2);
+            assert(full_inv_len_r >= inv_length_r_1 + inv_length_r_2);
+
+            if (eml_2) {
+                r_consumed_2 += eml_2;
+                q_consumed_2 += eml_2;
+                score_2 += score_model.match_s * eml_2;
                 cigar_2.push(EQ_OP, eml_2);
+            }
 
             if (to_print)
                 print();

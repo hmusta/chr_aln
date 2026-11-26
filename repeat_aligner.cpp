@@ -61,6 +61,63 @@ get_alignment(wfa::WFAligner& aligner,
     return std::make_pair(score, std::move(cigar));
 }
 
+std::pair<Score, SOffset> place_indel(std::string_view query,
+                                      std::string_view target,
+                                      const ScoreModel &score_model) {
+    assert(query.size() != target.size());
+
+    if (query.size() > target.size())
+        std::swap(query, target);
+
+    std::vector<Score> fw;
+    fw.reserve(query.size() + 1);
+    fw.emplace_back(0);
+    hamming_distance(
+        query, target.substr(0, query.size()),
+        score_model,
+        [&](Score prefix_score, char op, SOffset op_len, SOffset) {
+            for (int i = 0; i < op_len; ++i) {
+                Score op_score = (op != NEQ_OP ? score_model.match_s : score_model.mismatch_s);
+                fw.emplace_back(fw.back() + op_score);
+            }
+            std::ignore = prefix_score;
+            assert(prefix_score == fw.back());
+            return false;
+        }
+    );
+    assert(fw.size() == query.size() + 1);
+
+    std::vector<Score> bw(query.size() + 1);
+    auto bw_it = bw.rbegin() + 1;
+    hamming_distance(
+        query.rbegin(), query.rend(), target.rbegin(), target.rbegin() + query.size(),
+        score_model,
+        [&](Score suffix_score, char op, SOffset op_len, SOffset) {
+            for (int i = 0; i < op_len; ++i, ++bw_it) {
+                Score op_score = (op != NEQ_OP ? score_model.match_s : score_model.mismatch_s);
+                *bw_it = *(bw_it - 1) + op_score;
+            }
+            std::ignore = suffix_score;
+            assert(suffix_score == *(bw_it - 1));
+            return false;
+        }
+    );
+    assert(bw_it == bw.rend());
+
+    Score best_score = fw[0] + bw[0];
+    size_t best_i = 0;
+
+    for (size_t i = 1; i <= query.size(); ++i) {
+        Score score = fw[i] + bw[i];
+        if (score > best_score) {
+            best_score = score;
+            best_i = i;
+        }
+    }
+
+    return std::pair(best_score, best_i);
+}
+
 Cigar repeat_aligner(wfa::WFAligner& aligner,
                      const std::string &query,
                      const std::string &target) {
@@ -231,17 +288,19 @@ Cigar repeat_aligner(wfa::WFAligner& aligner,
     return cigar;
 }
 
-void call_mums(std::string_view query,
-               std::string_view query_rc,
-               std::string_view target,
-               size_t min_length,
-               const std::function<void(Ranges&&)> &callback,
-               SOffset qbegin,
-               SOffset qend,
-               SOffset qrcbegin,
-               SOffset qrcend,
-               SOffset tbegin,
-               SOffset tend) {
+void call_seeds(std::string_view query,
+                std::string_view query_rc,
+                const SeqIndex &target_idx,
+                std::string_view target,
+                size_t min_length,
+                const std::function<void(Ranges&&)> &callback,
+                SeedType seed_type,
+                SOffset qbegin,
+                SOffset qend,
+                SOffset qrcbegin,
+                SOffset qrcend,
+                SOffset tbegin,
+                SOffset tend) {
     if (target.size() < min_length)
         return;
 
@@ -278,6 +337,27 @@ void call_mums(std::string_view query,
         return str;
     };
 
+    auto check_mum = [&](const auto &m,
+                         std::string_view target_str,
+                         std::string_view query_str) {
+        assert(m.len);
+        #ifndef NDEBUG
+        std::string_view target_str_w(target_str.data() + m.ref, m.len);
+        std::string_view query_str_w(query_str.data() + m.query, m.len);
+        if (target_str_w != query_str_w) {
+            std::cerr << "ERROR: Invalid MUM\n"
+                        << target_str_w << "\n"
+                        << query_str_w
+                        << std::endl;
+            assert(false);
+        }
+        #else
+        std::ignore = m;
+        std::ignore = target_str;
+        std::ignore = query_str;
+        #endif
+    };
+
     std::string target_str = prepare_str(target.substr(tbegin, tend - tbegin), false);
     std::string query_str = prepare_str(query.substr(qbegin, qend - qbegin));
     std::string query_rc_str = prepare_str(query_rc.substr(qrcbegin, qrcend - qrcbegin));
@@ -312,24 +392,55 @@ void call_mums(std::string_view query,
     sa.construct();
 
     if (query_str.size() >= min_length) {
-        sa.findMAM_each(query_str.data(), query_str.size(), min_length, false, [&](const auto& m) {
-            assert(m.len);
+        auto call_match = [&](const auto& m) {
+            check_mum(m, target_str, query_str);
             Ranges mum(m.ref + tbegin, m.ref + m.len + tbegin, false,
                        m.query + qbegin, m.query + m.len + qbegin, false);
             assert(mum.check_equal(target, query, query_rc));
+            // std::string_view target_w = mum.get_seq_from_target(target);
+            // std::string target_w_rc = reverse_complement(target_w);
+            // mum.set_entropy(target_w);
+            mum.entropy = target_idx.get_entropy(mum.get_seq_from_target(target));
             callback(std::move(mum));
-        });
+        };
+
+        switch (seed_type) {
+            case SeedType::MUM: {
+                sa.findMUM_each(query_str.data(), query_str.size(), min_length, false, call_match);
+            } break;
+            case SeedType::MAM: {
+                sa.findMAM_each(query_str.data(), query_str.size(), min_length, false, call_match);
+            } break;
+            case SeedType::MEM: {
+                sa.findMEM_each(query_str.data(), query_str.size(), min_length, false, call_match);
+            } break;
+        }
     }
 
     if (query_rc_str.size() >= min_length) {
-        sa.findMAM_each(query_rc_str.data(), query_rc_str.size(), min_length, false, [&](const auto& m) {
-            assert(m.len);
+        auto call_rc_match = [&](const auto& m) {
+            check_mum(m, target_str, query_rc_str);
             Ranges rc_mum(m.ref + tbegin, m.ref + m.len + tbegin, false,
                           query_rc.size() - (m.query + m.len + qrcbegin),
                           query_rc.size() - (m.query + qrcbegin),
                           true);
             assert(rc_mum.check_equal(target, query, query_rc));
+            // rc_mum.set_entropy(rc_mum.get_seq_from_target(target));
+            rc_mum.entropy = target_idx.get_entropy(rc_mum.get_seq_from_target(target));
             callback(std::move(rc_mum));
-        });
+        };
+
+        switch (seed_type) {
+            case SeedType::MUM: {
+                sa.findMUM_each(query_rc_str.data(), query_rc_str.size(), min_length, false, call_rc_match);
+            } break;
+            case SeedType::MAM: {
+                sa.findMAM_each(query_rc_str.data(), query_rc_str.size(), min_length, false, call_rc_match);
+            } break;
+            case SeedType::MEM: {
+                sa.findMEM_each(query_rc_str.data(), query_rc_str.size(), min_length, false, call_rc_match);
+            } break;
+        }
+
     }
 }

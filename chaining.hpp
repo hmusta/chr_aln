@@ -1,5 +1,10 @@
 #pragma once
 
+#include "chaining_score_model.h"
+#include "helpers.hpp"
+#include "cigar.hpp"
+#include "offset_vector.hpp"
+
 #include <algorithm>
 #include <functional>
 #include <numbers>
@@ -10,6 +15,7 @@
 #include <tuple>
 #include <utility>
 #include <variant>
+#include <mutex>
 #include <vector>
 
 #include <cassert>
@@ -20,85 +26,16 @@
 #include <omp.h>
 #include <progress_bar.hpp>
 
-#include "helpers.hpp"
-#include "cigar.hpp"
-
-using kmer_t = uint64_t;
-
-struct ChainScoreModel {
-    ChainScoreModel(size_t min_len,
-                    size_t gap_switch,
-                    double exp_mismatch_frac_between_mum_bp = 0.01,
-                    size_t mx_gap = max_offset)
-          : match_s(1),
-            c1(std::exp(-exp_mismatch_frac_between_mum_bp * min_len)),
-            c2(0.05 * c1),
-            max_gap(mx_gap),
-            inv_ext_s(0),
-            inv_open_s(compute_inv_open_s(gap_switch)) {
-        assert(c1 > 0);
-        assert(inv_ext_s <= 0);
-        assert(inv_open_s <= 0);
-    }
-
-    Score get_match_score(SOffset len) const {
-        assert(len >= 0);
-        return len * match_s;
-    }
-
-    Score get_mismatch_score(SOffset len) const {
-        assert(len >= 0);
-
-        Score mismatch_score = -std::ceil(c2 * len);
-        assert(mismatch_score <= 0);
-        assert(len == 0 || mismatch_score < 0);
-
-        return mismatch_score;
-    }
-
-    Score get_gap_score(Offset gap_edits) const {
-        Score gap_score = gap_edits > 0
-            ? -std::ceil(get_gap_cost(gap_edits))
-            : 0;
-        assert(gap_score <= 0);
-        assert(gap_edits == 0 || gap_score < 0);
-        return gap_score;
-    }
-
-    double get_gap_cost(double gap_edits) const {
-        assert(gap_edits >= 1.0);
-        return c1 * gap_edits + std::log2(gap_edits);
-    }
-
-    Score compute_inv_open_s(size_t gap_switch) const {
-        // if gap_switch == max_offset, then our scoring model has linear gap cost,
-        // so use the beginning of the curve to estimate the slope
-        // otherwise, estimate the slope from the long-gap part of the function
-        size_t base_bp = gap_switch < max_offset ? gap_switch : 1;
-
-        // slope = get_gap_cost'(base_bp)
-        double inv_slope = c1 + std::numbers::ln2_v<double> / base_bp;
-
-        // get y-intercept
-        double inv_open = get_gap_cost(base_bp) - inv_slope * base_bp;
-
-        return -std::ceil(inv_open);
-    }
-
-    Score match_s;
-    double c1;
-    double c2;
-    SOffset max_gap;
-
-    Score inv_ext_s;
-    Score inv_open_s;
-};
-
 inline std::ostream& operator<<(std::ostream &out, const ChainScoreModel &a) {
     out << "chain params: "
-        << "match: " << a.match_s << "\t"
-        << "c1: " << a.c1 << "\t"
-        << "c2 (exp. num mismatches): " << a.c2 << "\t"
+        // << "match: " << (a.m != 0.0 ? a.get_match_score("A") : a.match_s) << "\t"
+        << "m: " << a.m << "\t"
+        << "x: " << a.x << "\t"
+        << "gopen: " << a.open << "\t"
+        << "c1 (lin.): " << a.c1 << "\t"
+        << "c2 (mm.): " << a.c2 << "\t"
+        << "f: " << a.f << "\t"
+        << "h (log.): " << a.h << "\t"
         << "max gap: " << a.max_gap << "\t"
         << "inv_open_s: " << a.inv_open_s << "\t"
         << "inv_ext_s: " << a.inv_ext_s;
@@ -193,16 +130,16 @@ extract_gap_seqs_switch(std::string_view target,
     assert(!is_close || i_next < ranges.size());
 
     const auto& [rbegin_prev, rend_prev, rorientation_prev, qbegin_prev, qend_prev, qorientation_prev, left_trim_prev,
-                 right_trim_prev] = ranges[i_prev];
+                 right_trim_prev, entropy_prev] = ranges[i_prev];
     const auto& [rbegin_start, rend_start, rorientation_start, qbegin_start, qend_start, qorientation_start, left_trim_start,
-                 right_trim_start] = ranges[i_start];
+                 right_trim_start, entropy_start] = ranges[i_start];
     const auto& [rbegin_end, rend_end, rorientation_end, qbegin_end, qend_end, qorientation_end, left_trim_end,
-                 right_trim_end] = ranges[i_end];
+                 right_trim_end, entropy_end] = ranges[i_end];
 
     assert(qorientation_prev != qorientation_start);
 
     const auto& [rbegin, rend, rorientation, qbegin, qend, qorientation, left_trim,
-                 right_trim] = ranges[!is_close ? i_start : i_next];
+                 right_trim, entropy] = ranges[!is_close ? i_start : i_next];
 
     SOffset mum_length = rend - rbegin;
     SOffset target_begin;
@@ -236,7 +173,7 @@ extract_gap_seqs_switch(std::string_view target,
     if constexpr (!is_close) {
         if (i_next < ranges.size()) {
             const auto& [rbegin_next, rend_next, rorientation_next, qbegin_next, qend_next, qorientation_next, left_trim_next,
-                         right_trim_next] = ranges[i_next];
+                         right_trim_next, entropy_next] = ranges[i_next];
             assert(qorientation_end != qorientation_next);
             // assert(rend_end <= rbegin_next);
             // assert(qend_start <= qbegin_next);
@@ -260,7 +197,7 @@ extract_gap_seqs_switch(std::string_view target,
         query_begin = inv_earliest_qbegin;
     } else {
         const auto& [rbegin_next, rend_next, rorientation_next, qbegin_next, qend_next, qorientation_next, left_trim_next,
-                     right_trim_next] = ranges[i_next];
+                     right_trim_next, entropy_next] = ranges[i_next];
         assert(qorientation_end != qorientation_next);
 
         inv_earliest_qend = std::min(qend_start, qbegin_next);
@@ -287,7 +224,10 @@ extract_gap_seqs_switch(std::string_view target,
                            overlap);
 }
 
-std::pair<std::vector<Ranges>, Score> chain_ranges(std::string_view target,
+std::pair<std::vector<Ranges>, Score> chain_ranges(const SeqIndex &target_idx,
+                                                   const SeqIndex &query_idx,
+                                                   const SeqIndex &query_rc_idx,
+                                                   std::string_view target,
                                                    std::string_view query,
                                                    std::string_view query_rc,
                                                    std::vector<Ranges>& ranges,
@@ -296,16 +236,16 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(std::string_view target,
                                                    size_t nthreads = 1,
                                                    bool show_progress = false);
 
-void reseed_large_gaps(std::string_view target,
-                       std::string_view query,
-                       std::string_view query_rc,
-                       const ScoreModel &score_model,
+void reseed_large_gaps(const SeqIndex &target_idx,
+                       const SeqIndex &query_idx,
+                       const SeqIndex &query_rc_idx,
+                       const ChainScoreModel &local_chain_score_model,
                        std::vector<Ranges>& best_chain,
                        std::vector<size_t>& inv_starts,
                        std::vector<size_t>& inv_ends,
                        SOffset k,
                        const std::function<bool(SOffset, SOffset)> &check_if_heuristics,
-                       SOffset max_gap = max_offset,
+                    //    SOffset max_gap = max_offset,
                        double exp_mismatch_frac_between_mum_bp = 0.01,
                        bool check_inversions = false,
                        size_t nthreads = 1,

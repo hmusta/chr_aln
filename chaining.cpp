@@ -2,6 +2,255 @@
 
 #include "repeat_aligner.hpp"
 
+struct Mass {
+    long double pmf;
+    long double cmf;
+    long double sf;
+};
+
+std::pair<std::vector<double>, double> generate_mismatch_scores(const ScoreModel &score_model, size_t min_len) {
+    std::vector<double> est_mismatches(min_len, 0);
+    OffsetVector<Mass> masses(min_len, Mass{.pmf=0.0L, .cmf=0.0L, .sf=1.0L});
+
+    constexpr long double etol = std::numeric_limits<long double>::epsilon();
+
+    long double m = score_model.M;
+    long double x = score_model.X;
+
+    // M = log2(1-s) + log2(1-P(I))
+    // X = log2(s) - log2(alph_size - 1) + log2(1-P(I))
+    // => s/(1-s) = exp2(X-M + log2(alph_size - 1)) =: x
+    // x = s/(1-s) => s = x/(1+x), 1-s = 1/(1+x)
+
+    long double l2alph_size_m1 = std::log2(static_cast<long double>(alph_size - 1));
+
+    long double l2s_odds = x - m + l2alph_size_m1;
+    long double ls_odds = l2s_odds * M_LN2;
+
+    long double lsub_rate_c = -logsumexp(ls_odds, 0.0L);
+    long double sub_rate_c = std::exp(lsub_rate_c);
+
+    long double lsub_rate = ls_odds + lsub_rate_c;
+    long double sub_rate = std::exp(lsub_rate);
+
+    // long double l2_1mpi = m - lsub_rate_c / M_LN2;
+
+    std::cerr << "log(o(s)): " << ls_odds
+              << "\tlsub_rate: " << lsub_rate << " lsub_rate_c: " << lsub_rate_c
+              << "\tsub_rate: " << std::exp(lsub_rate)
+              << std::endl;
+
+    auto lb_i = [](long double lp, long double lq, long double lx, size_t i, size_t k) {
+        assert(k > i);
+
+        std::vector<long double> elems;
+        elems.reserve(k - i);
+
+        long double base = lp - lq;
+        for (size_t j = i + 1; j <= k; ++j) {
+            elems.emplace_back(base + (lq - lx) * j);
+        }
+
+        return logsumexp(elems.begin(), elems.end());
+    };
+
+    auto lvarphi = [&lb_i](long double lp, long double lq, long double x, size_t k) {
+        return lb_i(lp, lq, std::log(x), 0, k);
+    };
+
+    long double xstar = bisect([
+        &](long double x) { return lvarphi(lsub_rate, lsub_rate_c, x, min_len); },
+        0.0L, 1.0L
+    );
+    assert(lvarphi(lsub_rate, lsub_rate_c, xstar, min_len) <= etol);
+
+    long double lxstar = std::log(xstar);
+    std::cerr << "x_star: " << xstar << " log(x_star): " << lxstar << std::endl;
+
+    // long double lxstar_c = log1mexp(lxstar);
+
+    long double lc = [&]() {
+        long double lc = lxstar * (1 - static_cast<ssize_t>(min_len));
+        std::vector<long double> lbis;
+        std::vector<long double> lbis_n;
+        lbis.reserve(min_len);
+        lbis_n.reserve(min_len);
+        for (size_t i = 0; i < min_len; ++i) {
+            lbis.emplace_back(lb_i(lsub_rate, lsub_rate_c, lxstar, i, min_len));
+            lbis_n.emplace_back(lbis.back() + lxstar * i);
+        }
+        return lc + logsumexp(lbis_n.begin(), lbis_n.end()) - logsumexp(lbis.begin(), lbis.end());
+    }();
+
+    std::cerr << "c: " << std::exp(lc) << " log(c): " << lc << std::endl;
+    // double c2 = x + lalph_size_m1 + lalph_size + lxstar;
+    // double c2 = x_approx + l2_1mpi + lxstar / M_LN2;
+    // double c2 = l2_1mpi + lxstar / M_LN2;
+    double c2 = (sub_rate_c - xstar) / ((1.0L - xstar) * min_len - xstar);
+    assert(c2 >= 0.0L);
+    std::cerr << "c2: " << c2 << std::endl;
+
+    bool print = true;
+
+    auto update = [&,k=static_cast<ssize_t>(min_len)](Mass&& mass, long double nmismatches, bool print = false) {
+        assert(masses.size());
+        assert(est_mismatches.size());
+
+        assert(mass.pmf >= 0.0L);
+        assert(mass.pmf <= 1.0L);
+        assert(mass.cmf >= 0.0L);
+        assert(mass.cmf <= 1.0L);
+        assert(mass.sf >= 0.0L);
+        assert(mass.sf <= 1.0L);
+
+        assert(mass.cmf >= masses.back().cmf);
+        assert(mass.sf <= masses.back().sf);
+
+        masses.emplace_back(std::move(mass));
+
+        est_mismatches.emplace_back(nmismatches);
+
+        assert(masses.size() == est_mismatches.size());
+
+        if (masses.alloc_size() > min_len + 1)
+            masses.dealloc_front();
+
+        const auto &[pmf, cmf, sf] = masses.back();
+
+        ssize_t n = est_mismatches.size() - 1;
+
+        // long double l2pmf_est = (lc + lxstar * (n - 1) + lxstar_c) / M_LN2;
+        // long double pmf_est = std::exp2(l2pmf_est);
+        // long double diff_p = std::abs(pmf - pmf_est);
+
+        long double l2sf_est = (lc + lxstar * n) / M_LN2;
+        long double sf_est = std::exp2(l2sf_est);
+        long double diff_sf = std::abs(sf - sf_est);
+
+        long double nmm_diff = nmismatches - est_mismatches[n - 1];
+        long double diff_nmm = std::abs(nmm_diff - c2);
+
+        long double total_diff = diff_sf + diff_nmm;
+
+        if (print) {
+            long double gap_len = n - k;
+            std::cerr << "n: " << n << "\t n-k: " << gap_len
+                        << "\test. nmismatches: " << est_mismatches[n]
+                        << "\test. sub rate: " << (est_mismatches[n] + 1) / (n + 1)
+                        << "\terr rate: " << std::exp(lsub_rate)
+                        // << "\tpmf: " << pmf << "," << pmf_est
+                        // << "\tcmf: " << cmf
+                        // << "\tsf: " << sf << "," << sf_est
+                        << "\t|delta(sf)|: " << diff_sf
+                        << "\t|delta(nmm)|: " << diff_nmm
+                        << "\ttot_diff: " << total_diff
+                        // << "\t|tot p - 1|: " << p_diff
+                        << "\tetol: " << 2 * etol
+                        // << "\tXapprox: " << x_approx * gap_len
+                        // << "\tneg P(I): " << l2_1mpi * gap_len
+                        // << "\trest: " << std::log2(pmf) - lsub_rate_c * min_len / M_LN2
+                        << std::endl;
+        }
+
+        assert(est_mismatches[n] >= 0);
+
+        // assert(std::abs(cmf + sf - 1.0L) <= etol);
+
+        // return total_diff;
+        // return diff_nmm;
+        return diff_sf;
+    };
+
+
+    {
+        long double lpmf = lsub_rate_c * min_len;
+        long double pmf = std::exp(lpmf);
+        long double sf = -std::expm1(lpmf);
+        update(Mass{.pmf=pmf, .cmf=pmf, .sf=sf}, 0.0L, print);
+    }
+
+    assert(est_mismatches.size() == min_len + 1);
+    assert(est_mismatches[min_len] == 0.0L);
+
+    for (size_t nn = est_mismatches.size(); ; ++nn) {
+        assert(nn > min_len);
+
+        size_t base_nn = nn - min_len - 1;
+        const auto &[base_pmf, base_cmf, base_sf] =  masses[base_nn];
+        assert(base_pmf <= base_cmf);
+        assert(nn > min_len * 2 || base_sf == 1.0L);
+
+        long double lpmf = std::log(base_sf) + lsub_rate_c * min_len + lsub_rate;
+        long double pmf = std::exp(lpmf);
+        long double cmf = masses.back().cmf + pmf;
+        long double sf = masses.back().sf - pmf;
+
+        // long double nmismatches = nn > min_len + 1
+        //     ? est_mismatches[nn - 1] + sub_rate + (est_mismatches[nn - 1] - est_mismatches[base_nn] - sub_rate_c) * base_pmf / base_sf
+        //     : 1.0L;
+        std::ignore = sub_rate;
+        long double nmismatches = 1.0L;
+        for (size_t i = 1; i <= min_len; ++i) {
+            nmismatches += std::exp(lsub_rate + lsub_rate_c * (i - 1) - lpmf + std::log(masses[nn - i].pmf) + std::log(est_mismatches[nn - i]));
+        }
+
+        long double diff = update(Mass{.pmf=pmf, .cmf=cmf, .sf=sf}, nmismatches, print);
+
+        assert(est_mismatches.size() == nn + 1);
+
+        if (nn > min_len * 2 && diff <= etol)
+            return std::make_pair(std::move(est_mismatches), c2);
+    }
+}
+
+ChainScoreModel::ChainScoreModel(const ScoreModel &score_model,
+                        size_t min_seed_len,
+                    size_t mx_gap)
+      : match_s(1),
+        mismatch_s(0),
+        m(score_model.M),
+        x(score_model.X),
+        max_gap(mx_gap),
+        inv_ext_s(0),
+        min_len(min_seed_len) {
+    assert(score_model.model_type == ScoreModel::ModelType::GAP_LOG);
+
+    std::tie(est_mismatches, c2) = generate_mismatch_scores(score_model, min_seed_len);
+    assert(c2 >= 0.0L);
+
+    h = -score_model.a;
+    c1 = -score_model.b;
+    open = -score_model.O;
+
+    inv_open_s = compute_inv_open_s(score_model.gap_switch);
+
+    f = c2 / c1;
+
+    long double l2alph_size_m1 = std::log2(static_cast<long double>(alph_size - 1));
+    long double l2s_odds = x - m + l2alph_size_m1;
+    long double ls_odds = l2s_odds * M_LN2;
+    long double lsub_rate_c = -logsumexp(ls_odds, 0.0L);
+    long double lsub_rate = ls_odds + lsub_rate_c;
+    xx = lsub_rate - l2alph_size_m1;
+}
+
+long double ChainScoreModel::get_mismatch_score_logodds(const SeqIndex &idx, std::string_view seq) const {
+    if (seq.empty())
+        return 0;
+
+    size_t n = seq.size() + min_len - 1;
+    size_t nest_idx = std::min(n, est_mismatches.size() - 1);
+    long double est_nmm = est_mismatches[nest_idx] + c2 * (n - nest_idx) + 1.0L;
+    assert(est_nmm <= seq.size());
+    long double est_nm = static_cast<long double>(seq.size()) - est_nmm;
+
+    return est_nm * x + est_nmm * m + idx.get_entropy(seq);
+}
+
+long double ChainScoreModel::get_match_score_logodds(const SeqIndex &idx, std::string_view seq) const {
+    return m * seq.size() + idx.get_entropy(seq);
+}
+
 void print_chain(std::ostream &out,
                  std::string_view theader,
                  std::string_view target,
@@ -46,12 +295,17 @@ void print_chain(std::ostream &out,
             << chain[i].qbegin + 1 << "-" << chain[i].qend << "\t"
             << chain[i].size() << "\t"
             << chain[i].diag() << " / " << target_diag << "\t"
-            << "(" << chain[i].left_trim << "," << chain[i].right_trim << ")"
+            << "(" << chain[i].left_trim << "," << chain[i].right_trim << ")" << "\t"
+            << chain[i].entropy << "\t"
+            << chain[i].entropy / chain[i].size()
             << std::endl;
     }
 }
 
-std::pair<std::vector<Ranges>, Score> chain_ranges(std::string_view target,
+std::pair<std::vector<Ranges>, Score> chain_ranges(const SeqIndex &target_idx,
+                                                   const SeqIndex &query_idx,
+                                                   const SeqIndex &query_rc_idx,
+                                                   std::string_view target,
                                                    std::string_view query,
                                                    std::string_view query_rc,
                                                    std::vector<Ranges>& ranges,
@@ -59,6 +313,7 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(std::string_view target,
                                                    bool chain_inversions,
                                                    size_t nthreads,
                                                    bool show_progress) {
+    std::ignore = query_rc_idx;
     if (ranges.empty())
         return std::make_pair(ranges, 0);
 
@@ -72,40 +327,69 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(std::string_view target,
     ranges.emplace_back(0, 0, false, 0, 0, false);
     ranges.emplace_back(target.size(), target.size(), false, query.size(), query.size(), false);
 
-    auto get_overlap_score = [&chain_score_model](SOffset overlap, SOffset /* right_trim */) -> Score {
-        return chain_score_model.get_match_score(overlap);
+    auto get_overlap_score = [&target,&chain_score_model,&target_idx](const Ranges &seed, SOffset overlap, SOffset rend) -> Score {
+        assert(rend == seed.rend);
+
+        SOffset size = seed.size();
+        assert(overlap <= size);
+
+        std::string_view target_w(target.data() + rend - overlap, target.data() + rend);
+        return std::round(chain_score_model.get_match_score_logodds(target_idx, target_w));
     };
 
-    auto get_gap_score = [&chain_score_model](SOffset rend_a, SOffset rend_b, SOffset qend_a,
+    auto get_gap_score = [&chain_score_model,&target,&query](SOffset rend_a, SOffset rend_b, SOffset qend_a,
                                               SOffset qend_b,
-                                              SOffset /* overlap */ = 0,
-                                              bool /* is_end */ = false) -> Score {
+                                              SOffset overlap) -> Score {
+        rend_b -= overlap;
+        qend_b -= overlap;
         assert(rend_a <= rend_b);
         assert(qend_a <= qend_b);
+        assert(rend_a <= static_cast<SOffset>(target.size()));
+        assert(qend_a <= static_cast<SOffset>(query.size()));
+        assert(rend_b <= static_cast<SOffset>(target.size()));
+        assert(qend_b <= static_cast<SOffset>(query.size()));
+
         SOffset dist = rend_b - rend_a;
         SOffset qdist = qend_b - qend_a;
 
         Offset gap_edits = std::abs(dist - qdist);
-        return chain_score_model.get_gap_score(gap_edits);
+        return std::round(chain_score_model.get_gap_score(gap_edits));
     };
 
     auto get_mismatch_score
-            = [&chain_score_model](SOffset rend_a, SOffset rend_b, SOffset qend_a,
-                                   SOffset qend_b, SOffset overlap = 0,
-                                   bool /* is_end */ = false) -> Score {
+            = [&chain_score_model,&target_idx,&query_idx,&target,&query](SOffset rend_a, SOffset rbegin_b, SOffset rend_b, SOffset qend_a,
+                                   SOffset qend_b, SOffset overlap) -> Score {
+        SOffset seed_size = rend_b - rbegin_b;
+        assert(seed_size >= overlap);
+
+        rend_b -= overlap;
+        qend_b -= overlap;
+        assert(rbegin_b <= rend_b);
         assert(rend_a <= rend_b);
         assert(qend_a <= qend_b);
+        assert(rend_a <= static_cast<SOffset>(target.size()));
+        assert(qend_a <= static_cast<SOffset>(query.size()));
+        assert(rend_b <= static_cast<SOffset>(target.size()));
+        assert(qend_b <= static_cast<SOffset>(query.size()));
+
         SOffset dist = rend_b - rend_a;
         SOffset qdist = qend_b - qend_a;
 
         SOffset min_dist = std::min(dist, qdist);
-        assert(min_dist >= overlap);
 
-        #ifdef NDEBUG
-        std::ignore = overlap;
-        #endif
+        if (seed_size > overlap)
+            return 0;
 
-        return chain_score_model.get_mismatch_score(min_dist);
+        if (min_dist == dist) {
+            assert(rend_a + min_dist == rbegin_b);
+            assert(target.data() + rend_a + min_dist <= target.data() + target.size());
+            std::string_view target_w(target.data() + rend_a, min_dist);
+            return std::round(chain_score_model.get_mismatch_score_logodds(target_idx, target_w));
+        } else {
+            assert(query.data() + qend_a + min_dist <= query.data() + query.size());
+            std::string_view query_w(query.data() + qend_a, min_dist);
+            return std::round(chain_score_model.get_mismatch_score_logodds(query_idx, query_w));
+        }
     };
 
     auto get_inv_score = [&chain_score_model]<bool open>(SOffset qend_a, SOffset qend_b) -> Score {
@@ -141,7 +425,7 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(std::string_view target,
 
         it_a->assert_valid();
         const auto& [rbegin_a, rend_a, rorientation_a, qbegin_a, qend_a, qorientation_a,
-                     left_trim_a, right_trim_a] = *it_a;
+                     left_trim_a, right_trim_a, entropy_a] = *it_a;
 
         SOffset mum_length_a = it_a->size();
 
@@ -151,7 +435,7 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(std::string_view target,
 
         it_b->assert_valid();
         const auto& [rbegin_b, rend_b, rorientation_b, qbegin_b, qend_b, qorientation_b,
-                     left_trim_b, right_trim_b] = *it_b;
+                     left_trim_b, right_trim_b, entropy_b] = *it_b;
 
         if (!chain_inversions && (qorientation_a || qorientation_b))
             return 0;
@@ -177,12 +461,10 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(std::string_view target,
             assert(overlap >= 0);
             assert(mum_length_b == 0 || overlap > 0);
 
-            Score gap_score = get_gap_score(rend_a, rend_b, qend_a, qend_b, overlap,
-                                              mum_length_a == 0 || mum_length_b == 0)
-                                    + get_mismatch_score(rend_a, rend_b, qend_a, qend_b, overlap,
-                                              mum_length_a == 0 || mum_length_b == 0);
+            Score gap_score = get_gap_score(rend_a, rend_b, qend_a, qend_b, overlap)
+                                    + get_mismatch_score(rend_a, rbegin_b, rend_b, qend_a, qend_b, overlap);
 
-            Score overlap_score_adj = get_overlap_score(overlap, right_trim_b);
+            Score overlap_score_adj = get_overlap_score(*it_b, overlap, rend_b);
 
             Score base_chain_score = chain_score_a;
             if (qorientation_b) {
@@ -196,12 +478,14 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(std::string_view target,
                 last_b = i;
 
                 if (qorientation_b) {
+                    // std::cerr << "FTOI\t" << chain_score_a << " -> " << chain_score << "\t" << *it_a << "\t" << *it_b << "\n";
                     last_op_b = LastOp::INVERTED;
                     chain_score_inv_b = base_chain_score;
                     last_inv_b = i;
                     start_inv_b = j;
                     last_op_inv_b = LastOp::MATCH;
                 } else {
+                    // std::cerr << "FTOF\t" << chain_score_a << " -> " << chain_score << "\t" << *it_a << "\t" << *it_b << "\n";
                     last_op_b = LastOp::MATCH;
                 }
 
@@ -214,6 +498,8 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(std::string_view target,
                 last_op_inv_b = LastOp::MATCH;
 
                 return 2;
+            // } else {
+            //     std::cerr << "FTOfail\t" << chain_score_a << " -> " << chain_score << " <= " << chain_score_b << "\t" << *it_a << "\t" << *it_b << "\n";
             }
 
             return 1;
@@ -295,6 +581,14 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(std::string_view target,
 
                 if (end_suffix_trim >= ranges[i_end].size())
                     return 0;
+
+                // these next two ensure that both begin and end coordinates advance after trimming
+                if (dp_table[i].it - ranges.begin() == static_cast<SOffset>(i_start) && ranges[i_start].rbegin + static_cast<SOffset>(start_prefix_trim) >= ranges[i_end].rbegin)
+                    return 0;
+
+                assert(ranges[dp_table[j].it - ranges.begin()].qbegin < ranges[dp_table[i].it - ranges.begin()].qbegin);
+                if (ranges[dp_table[j].it - ranges.begin()].qbegin + static_cast<SOffset>(end_suffix_trim) >= ranges[dp_table[i].it - ranges.begin()].qbegin)
+                    return 0;
             } else {
                 if (start_prefix_trim + end_suffix_trim >= ranges[i_start].size())
                     return 0;
@@ -312,12 +606,10 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(std::string_view target,
             assert(overlap >= 0);
             assert(mum_length_b == 0 || overlap > 0);
 
-            Score gap_score = get_gap_score(rend_a, rend_b, qbegin_b, qbegin_a, overlap,
-                                                mum_length_a == 0 || mum_length_b == 0)
-                                    + get_mismatch_score(rend_a, rend_b, qbegin_b, qbegin_a, overlap,
-                                                mum_length_a == 0 || mum_length_b == 0);
+            Score gap_score = get_gap_score(rend_a, rend_b, qbegin_b, qbegin_a, overlap)
+                                    + get_mismatch_score(rend_a, rbegin_b, rend_b, qbegin_b, qbegin_a, overlap);
 
-            Score overlap_score_adj = get_overlap_score(overlap, right_trim_b);
+            Score overlap_score_adj = get_overlap_score(*it_b, overlap, rend_b);
 
             Score chain_score = chain_score_inv_a
                     + gap_score
@@ -328,10 +620,10 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(std::string_view target,
             SOffset q_end = q_begin + query_w_1.size() + eml_1;
 
             Score close_gap_score =
-                get_gap_score(t_begin, t_end, q_begin, q_end)
-                    + get_mismatch_score(t_begin, t_end, q_begin, q_end);
+                get_gap_score(t_begin, t_end, q_begin, q_end, eml_1)
+                    + get_mismatch_score(t_begin, t_end - eml_1, t_end, q_begin, q_end, eml_1);
 
-            Score close_overlap_score_adj = get_overlap_score(eml_1, 0);
+            Score close_overlap_score_adj = get_overlap_score(ranges[i_start], eml_1, t_end);
 
             if (chain_score + close_overlap_score_adj + close_gap_score > chain_score_b) {
                 chain_score_b = chain_score + close_overlap_score_adj + close_gap_score;
@@ -366,7 +658,7 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(std::string_view target,
 
             auto start_it = dp_table[start_inv_a].it;
             const auto& [rbegin_start, rend_start, rrc_start, qbegin_start, qend_start, qrc_start, left_trim_start,
-                         right_trim_start] = *start_it;
+                         right_trim_start, entropy_start] = *start_it;
             assert(qbegin_a <= qbegin_start);
             assert(start_inv_a == i || qbegin_a < qbegin_start);
             assert(qend_a <= qend_start);
@@ -393,6 +685,8 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(std::string_view target,
                                                  i_start,
                                                  i_end,
                                                  i_next);
+            assert(q_begin_open == query_w_1.data() - query.data());
+            assert(t_begin_open == target_w_1.data() - target.data());
 
             auto [ql_2, query_w_2, query_rc_w_2, target_w_2, mum_length_2, q_begin_close, t_begin_close, close_overlap]
                 = extract_gap_seqs_switch<true>(target, query, query_rc,
@@ -401,6 +695,8 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(std::string_view target,
                                                 i_start,
                                                 i_end,
                                                 i_next);
+            assert(q_begin_close == query_rc_w_2.data() - query.data());
+            assert(t_begin_close == target_w_2.data() - target.data());
 
             // for reference
             // // add this to rbegin, subtract this from qend
@@ -433,6 +729,39 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(std::string_view target,
 
                 if (end_suffix_trim >= ranges[i_end].size())
                     return 0;
+
+                // these next checks ensure that begin and end coordinates advance after trimming
+                // compute a backtrace to get the indices from i_start to i_end
+                std::vector<size_t> bt;
+                size_t dp_i_cur = i;
+                size_t i_cur = dp_table[dp_i_cur].it - ranges.begin();
+                assert(i_cur == i_end);
+                while (i_cur != i_start) {
+                    dp_i_cur = dp_table[dp_i_cur].last_inv;
+                    assert(dp_i_cur < dp_table.size());
+
+                    i_cur = dp_table[dp_i_cur].it - ranges.begin();
+                    assert(i_cur < ranges.size());
+
+                    if (i_cur != i_start)
+                        bt.emplace_back(i_cur);
+                }
+
+                size_t i_start_succ = bt.empty() ? i_end : bt.back();
+                size_t i_end_pred = bt.empty() ? i_start : bt.front();
+                if (ranges[i_start].rbegin + static_cast<SOffset>(start_prefix_trim) >= ranges[i_start_succ].rbegin)
+                    return 0;
+
+                if (ranges[i_end].rend - static_cast<SOffset>(end_suffix_trim) <= ranges[i_end_pred].rend)
+                    return 0;
+
+                assert(ranges[i_end].qbegin < ranges[i_end_pred].qbegin);
+                if (ranges[i_end].qbegin + static_cast<SOffset>(end_suffix_trim) >= ranges[i_end_pred].qbegin)
+                    return 0;
+
+                assert(ranges[i_start].qend > ranges[i_start_succ].qend);
+                if (ranges[i_start].qend - static_cast<SOffset>(start_prefix_trim) <= ranges[i_start_succ].qend)
+                    return 0;
             } else {
                 if (start_prefix_trim + end_suffix_trim >= ranges[i_start].size())
                     return 0;
@@ -443,37 +772,51 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(std::string_view target,
             assert(close_overlap >= 0);
             assert(mum_length_b == 0 || close_overlap > 0);
 
-            Score overlap_score_adj = get_overlap_score(overlap, 0);
-            Score close_overlap_score_adj = get_overlap_score(close_overlap, 0);
+            Score overlap_score_adj = get_overlap_score(ranges[i_start], overlap, ranges[i_start].rend);
+            Score close_overlap_score_adj = get_overlap_score(ranges[i_next], close_overlap, ranges[i_next].rend);
 
             SOffset t_end_open = t_begin_open + target_w_1.size() + overlap;
             SOffset q_end_open_1 = q_begin_open + query_w_1.size() + overlap;
-            SOffset q_end_open_2 = q_begin_open + query_rc_w_1.size() + overlap;
 
             SOffset t_end_close = t_begin_close + target_w_2.size() + close_overlap;
-            SOffset q_end_close_1 = q_begin_close + query_w_2.size() + close_overlap;
             SOffset q_end_close_2 = q_begin_close + query_rc_w_2.size() + close_overlap;
 
-            Score close_gap_score = std::max(
-                get_gap_score(t_begin_open, t_end_open, q_begin_open, q_end_open_1)
-                    + get_mismatch_score(t_begin_open, t_end_open, q_begin_open, q_end_open_1)
-                    + get_gap_score(t_begin_close, t_end_close, q_begin_close, q_end_close_2)
-                    + get_mismatch_score(t_begin_close, t_end_close, q_begin_close, q_end_close_2),
-                get_gap_score(t_begin_open, t_end_open, q_begin_open, q_end_open_2)
-                    + get_mismatch_score(t_begin_open, t_end_open, q_begin_open, q_end_open_2)
-                    + get_gap_score(t_begin_close, t_end_close, q_begin_close, q_end_close_1)
-                    + get_mismatch_score(t_begin_close, t_end_close, q_begin_close, q_end_close_1)
-            );
+            Score open_gap_score_fw = get_gap_score(t_begin_open, t_end_open, q_begin_open, q_end_open_1, overlap)
+                    + get_mismatch_score(t_begin_open, t_end_open - overlap, t_end_open, q_begin_open, q_end_open_1, overlap);
+            Score close_gap_score_fw = get_gap_score(t_begin_close, t_end_close, q_begin_close, q_end_close_2, close_overlap)
+                    + get_mismatch_score(t_begin_close, t_end_close - close_overlap, t_end_close, q_begin_close, q_end_close_2, close_overlap);
+
+            // SOffset q_begin_open_2 = q_begin_open;
+            // SOffset q_end_open_2 = q_begin_open + query_rc_w_1.size() + overlap;
+            SOffset q_begin_open_2 = query.size() - (query_rc_w_1.data() + query_rc_w_1.size() - query_rc.data());
+            // assert(q_begin_open_2 == q_begin_open);
+            SOffset q_end_open_2 = query.size() - (query_rc_w_1.data() - overlap - query_rc.data());
+            Score open_gap_score_bw = get_gap_score(t_begin_open, t_end_open, q_begin_open_2, q_end_open_2, overlap)
+                    + get_mismatch_score(t_begin_open, t_end_open - overlap, t_end_open, q_begin_open_2, q_end_open_2, overlap);
+
+            // SOffset q_begin_close_1 = q_begin_close;
+            // SOffset q_end_close_1 = q_end_close_2;
+            SOffset q_begin_close_1 = query.size() - (query_w_2.data() + query_w_2.size() - query_rc.data());
+            SOffset q_end_close_1 = query.size() - (query_w_2.data() - query_rc.data()) + close_overlap;
+            // assert(q_end_close_1 == q_end_close_2);
+            Score close_gap_score_bw = get_gap_score(t_begin_close, t_end_close, q_begin_close_1, q_end_close_1, close_overlap)
+                    + get_mismatch_score(t_begin_close, t_end_close - close_overlap, t_end_close, q_begin_close_1, q_end_close_1, close_overlap);
+
+            Score close_gap_score = std::max(open_gap_score_fw + close_gap_score_fw,
+                                             open_gap_score_bw + close_gap_score_bw);
 
             Score chain_score = chain_score_inv_a
                                     + close_gap_score
                                     + overlap_score_adj + close_overlap_score_adj;
 
             if (chain_score > chain_score_b) {
+                // std::cerr << "ITOF\t" << chain_score_a << " -> " << chain_score << "\t" << *it_a << "\t" << *it_b << "\n";
                 chain_score_b = chain_score;
                 last_b = i;
                 last_op_b = LastOp::MATCH;
                 return 2;
+            // } else {
+            //     std::cerr << "ITOFfail\t" << chain_score_a << " -> " << chain_score << " <= " << chain_score_b << "\t" << *it_a << "\t" << *it_b << "\n";
             }
 
             return 1;
@@ -550,7 +893,7 @@ extract_gap_seqs_continue(std::string_view target,
     bool qorientation_last = false;
     {
         const auto& [rbegin, rend, rorientation, qbegin, qend, qorientation, left_trim,
-                     right_trim] = best_chain[i - 1];
+                     right_trim, entropy] = best_chain[i - 1];
         qi_b = qbegin;
         qi = qend;
         ti = rend;
@@ -559,7 +902,7 @@ extract_gap_seqs_continue(std::string_view target,
     SOffset exact_match_length = max_offset;
 
     const auto& [rbegin, rend, rorientation, qbegin, qend, qorientation, left_trim,
-                 right_trim] = best_chain[i];
+                 right_trim, entropy] = best_chain[i];
     assert(rend - rbegin == qend - qbegin);
     mum_length = rend - rbegin;
 
@@ -599,23 +942,28 @@ extract_gap_seqs_continue(std::string_view target,
                            mum_length, !qorientation ? qi : qi_b, ti, exact_match_length);
 }
 
-void reseed_large_gaps(std::string_view target,
-                       std::string_view query,
-                       std::string_view query_rc,
-                       const ScoreModel &score_model,
+void reseed_large_gaps(const SeqIndex &target_idx,
+                       const SeqIndex &query_idx,
+                       const SeqIndex &query_rc_idx,
+                       const ChainScoreModel &local_chain_score_model,
                        std::vector<Ranges>& best_chain,
                        std::vector<size_t>& inv_starts,
                        std::vector<size_t>& inv_ends,
                        SOffset k,
                        const std::function<bool(SOffset, SOffset)> &check_if_heuristics,
-                       SOffset max_gap,
+                    //    SOffset max_gap,
                        double exp_mismatch_frac_between_mum_bp,
                        bool check_inversions,
                        size_t nthreads,
                        bool show_progress,
                        bool show_progress_per_chaining) {
+    std::string_view target = target_idx.seq;
+    std::string_view query = query_idx.seq;
+    std::string_view query_rc = query_rc_idx.seq;
+
     // TODO: implement a progress bar based on coords of old_chain_size
     std::ignore = show_progress;
+    SeedType seed_type = SeedType::MEM;
 
     size_t old_chain_size = best_chain.size();
     for (size_t i = 1; i < best_chain.size(); ++i) {
@@ -652,30 +1000,37 @@ void reseed_large_gaps(std::string_view target,
             std::vector<Ranges> mums;
             size_t num_fw_seeds = 0;
             size_t num_rc_seeds = 0;
-            call_mums(query_w, query_rc_w, target_w, k, [&](Ranges&& mum) {
+            call_seeds(query_w, query_rc_w, target_idx, target_w, k, [&](Ranges&& mum) {
                 num_fw_seeds += !mum.qorientation;
                 num_rc_seeds += mum.qorientation;
                 mums.emplace_back(std::move(mum));
-            });
+            }, seed_type);
             std::cout << "Continue i: " << i
                     << " reseeding found "
                     << num_fw_seeds << " fw seeds and "
                     << num_rc_seeds << " rc seeds in "
                     << ti+1 << "-" << ti + target_w.size() << "(" << target_w.size() << ")\t"
-                    << qi+1 << "-" << qi + query_w.size() << "(" << query_w.size() << ")\n";
+                    << qi+1 << "-" << qi + query_w.size() << "(" << query_w.size() << ")"
+                    << std::endl;
 
             if (mums.empty())
                 continue;
 
-            ChainScoreModel local_chain_score_model(
-                k,
-                score_model.gap_switch,
-                exp_mismatch_frac_between_mum_bp,
-                max_gap
-            );
+            // ChainScoreModel local_chain_score_model(
+            //     k,
+            //     score_model.gap_switch,
+            //     exp_mismatch_frac_between_mum_bp,
+            //     max_gap
+            // );
+            std::ignore = exp_mismatch_frac_between_mum_bp;
+            // ChainScoreModel local_chain_score_model(
+            //     score_model_log,
+            //     k,
+            //     max_gap
+            // );
 
             auto [local_chain, local_chain_score] = chain_ranges(
-                target_w, query_w, query_rc_w, mums, local_chain_score_model,
+                target_idx, query_idx, query_rc_idx, target_w, query_w, query_rc_w, mums, local_chain_score_model,
                 check_inversions,
                 std::min<size_t>(nthreads, mums.size() * (mums.size() - 1)),
                 show_progress_per_chaining
@@ -817,12 +1172,12 @@ void reseed_large_gaps(std::string_view target,
                 mums.emplace_back(std::move(mum));
             };
 
-            call_mums(query_w, query_rc_w, target_w, k, push_mum);
+            call_seeds(query_w, query_rc_w, target_idx, target_w, k, push_mum, seed_type);
 
-            call_mums(query_w, query_rc_w, target_w, k, push_mum,
-                      0, query_w_1.size(),
-                      0, query_rc_w_1.size(),
-                      0, target_w_1.size());
+            call_seeds(query_w, query_rc_w, target_idx, target_w, k, push_mum, seed_type,
+                       0, query_w_1.size(),
+                       0, query_rc_w_1.size(),
+                       0, target_w_1.size());
 
             SOffset prev_covered = best_chain[i].size();
             for (size_t j = i + 1; j <= inv_ends[i]; ++j) {
@@ -840,10 +1195,10 @@ void reseed_large_gaps(std::string_view target,
                 assert(query_w_j.end() <= query_rc_w.end());
                 assert(target_w.begin() <= target_w_j.begin());
                 assert(target_w_j.end() <= target_w.end());
-                call_mums(query_w, query_rc_w, target_w, k, push_mum,
-                          0, 0,
-                          query_w_j.data() - query_rc_w.data(), query_w_j.data() - query_rc_w.data() + query_w_j.size(),
-                          target_w_j.data() - target_w.data(), target_w_j.data() - target_w.data() + target_w_j.size());
+                call_seeds(query_w, query_rc_w, target_idx, target_w, k, push_mum, seed_type,
+                           0, 0,
+                           query_w_j.data() - query_rc_w.data(), query_w_j.data() - query_rc_w.data() + query_w_j.size(),
+                           target_w_j.data() - target_w.data(), target_w_j.data() - target_w.data() + target_w_j.size());
             }
 
             assert(query_w.begin() <= query_rc_w_2.begin());
@@ -852,11 +1207,11 @@ void reseed_large_gaps(std::string_view target,
             assert(query_w_2.end() <= query_rc_w.end());
             assert(target_w.begin() <= target_w_2.begin());
             assert(target_w_2.end() <= target_w.end());
-            call_mums(query_w, query_rc_w, target_w, k, push_mum,
-                      query_w.size() - query_rc_w_2.size(), query_w.size(),
-                      query_rc_w.size() - query_w_2.size(), query_rc_w.size(),
-                      target_w.size() - target_w_2.size(),
-                      target_w.size());
+            call_seeds(query_w, query_rc_w, target_idx, target_w, k, push_mum, seed_type,
+                       query_w.size() - query_rc_w_2.size(), query_w.size(),
+                       query_rc_w.size() - query_w_2.size(), query_rc_w.size(),
+                       target_w.size() - target_w_2.size(),
+                       target_w.size());
 
             std::sort(mums.begin(), mums.end());
             mums.erase(std::unique(mums.begin(), mums.end()), mums.end());
@@ -875,16 +1230,8 @@ void reseed_large_gaps(std::string_view target,
             if (mums.empty())
                 continue;
 
-            ChainScoreModel local_chain_score_model(
-                k,
-                // local_min_mum_length,
-                score_model.gap_switch,
-                exp_mismatch_frac_between_mum_bp,
-                max_gap
-            );
-
             auto [local_chain, local_chain_score] = chain_ranges(
-                target_w, query_w, query_rc_w, mums, local_chain_score_model,
+                target_idx, query_idx, query_rc_idx, target_w, query_w, query_rc_w, mums, local_chain_score_model,
                 check_inversions,
                 std::min<size_t>(nthreads, mums.size() * (mums.size() - 1)),
                 show_progress_per_chaining
@@ -1057,13 +1404,13 @@ compute_invs(std::string_view target,
     for (size_t j = best_chain.size(); j > 0; --j) {
         size_t i = j - 1;
         const auto& [rbegin, rend, rorientation, qbegin, qend, qorientation,
-                        left_trim, right_trim] = best_chain[i];
+                        left_trim, right_trim, entropy] = best_chain[i];
 
         if (qorientation) {
             if (j < best_chain.size()) {
                 const auto& [rbegin_next, rend_next, rorientation_next, qbegin_next,
                                 qend_next, qorientation_next, left_trim_next,
-                                right_trim_next] = best_chain[j];
+                                right_trim_next, entropy_next] = best_chain[j];
                 inv_ends[i] = !qorientation_next ? i : inv_ends[j];
             } else {
                 inv_ends[i] = i;
@@ -1076,12 +1423,12 @@ compute_invs(std::string_view target,
     std::vector<size_t> inv_starts(best_chain.size(), best_chain.size());
     for (size_t i = 0; i < best_chain.size(); ++i) {
         const auto& [rbegin, rend, rorientation, qbegin, qend, qorientation,
-                        left_trim, right_trim] = best_chain[i];
+                        left_trim, right_trim, entropy] = best_chain[i];
         if (qorientation) {
             if (i) {
                 const auto& [rbegin_last, rend_last, rorientation_last, qbegin_last,
                                 qend_last, qorientation_last, left_trim_last,
-                                right_trim_last] = best_chain[i - 1];
+                                right_trim_last, entropy_last] = best_chain[i - 1];
                 inv_starts[i] = !qorientation_last ? i : inv_starts[i - 1];
             } else {
                 inv_starts[i] = i;
