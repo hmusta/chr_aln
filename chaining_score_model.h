@@ -69,6 +69,10 @@ struct ChainScoreModel {
         return -std::ceil(inv_open) * 2;
     }
 
+    long double get_sub_rate_est() const {
+        return (est_mismatches.back() + 1) / est_mismatches.size();
+    }
+
     Score match_s;
     Score mismatch_s;
     double e;
@@ -90,3 +94,20 @@ struct ChainScoreModel {
     size_t min_len;
     std::vector<double> est_mismatches;
 };
+
+inline std::ostream& operator<<(std::ostream &out, const ChainScoreModel &a) {
+    out << "chain params: "
+        << "m: " << a.m << "\t"
+        << "x: " << a.x << "\t"
+        << "gopen: " << a.open << "\t"
+        << "c1 (lin.): " << a.c1 << "\t"
+        << "c2 (mm.): " << a.c2 << "\t"
+        << "f: " << a.f << "\t"
+        << "h (log.): " << a.h << "\t"
+        << "max gap: " << a.max_gap << "\t"
+        << "inv_open_s: " << a.inv_open_s << "\t"
+        << "inv_ext_s: " << a.inv_ext_s << "\t"
+        << "est. sub. rate: " << a.get_sub_rate_est();
+
+    return out;
+}

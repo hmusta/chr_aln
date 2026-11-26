@@ -26,23 +26,6 @@
 #include <omp.h>
 #include <progress_bar.hpp>
 
-inline std::ostream& operator<<(std::ostream &out, const ChainScoreModel &a) {
-    out << "chain params: "
-        // << "match: " << (a.m != 0.0 ? a.get_match_score("A") : a.match_s) << "\t"
-        << "m: " << a.m << "\t"
-        << "x: " << a.x << "\t"
-        << "gopen: " << a.open << "\t"
-        << "c1 (lin.): " << a.c1 << "\t"
-        << "c2 (mm.): " << a.c2 << "\t"
-        << "f: " << a.f << "\t"
-        << "h (log.): " << a.h << "\t"
-        << "max gap: " << a.max_gap << "\t"
-        << "inv_open_s: " << a.inv_open_s << "\t"
-        << "inv_ext_s: " << a.inv_ext_s;
-
-    return out;
-}
-
 void print_chain(std::ostream &out,
                  std::string_view theader,
                  std::string_view target,
