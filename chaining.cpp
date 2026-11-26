@@ -328,10 +328,9 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(const SeqIndex &target_idx,
     ranges.emplace_back(target.size(), target.size(), false, query.size(), query.size(), false);
 
     auto get_overlap_score = [&target,&chain_score_model,&target_idx](const Ranges &seed, SOffset overlap, SOffset rend) -> Score {
+        std::ignore = seed;
         assert(rend == seed.rend);
-
-        SOffset size = seed.size();
-        assert(overlap <= size);
+        assert(overlap <= static_cast<SOffset>(seed.size()));
 
         std::string_view target_w(target.data() + rend - overlap, target.data() + rend);
         return std::round(chain_score_model.get_match_score_logodds(target_idx, target_w));
