@@ -7,6 +7,8 @@
 
 #include <cctype>
 
+#include "two_piece_affine_fit.hpp"
+
 std::tuple<long double, long double, long double, long double, long double>
 polylog_and_partial(long double ilogit_z, long double q, size_t l_s,
                     long double rel_tol = std::numeric_limits<long double>::epsilon()) {
@@ -74,8 +76,6 @@ polylog_and_partial(long double ilogit_z, long double q, size_t l_s,
     return std::make_tuple(li, li_part, dli, dli_part, l_s_est);
 }
 
-
-
 ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L)
       : model_type(ModelType::GAP_LOG),
         gap_switch(L) {
@@ -85,10 +85,6 @@ ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L
     std::cout << "sub rate: " << e_s << " sub+short indel: " << e_i << " error: " << e << " L_s: " << L << std::endl;
 
     p = e;
-
-    // long double ls = std::log(static_cast<long double>(alph_size));
-    // long double ls_m1 = std::log(static_cast<long double>(alph_size - 1));
-
 
     long double r_short = (odds(e_i) - odds(e_s)) / (odds(e) - odds(e_s));
     assert(r_short >= 0.0);
@@ -108,11 +104,6 @@ ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L
         r_long_err = r_long_err * r_long_err;
 
         return std::make_pair(r_long_est, r_long_err);
-
-        // long double l_s_err = l_s - l_s_est;
-        // l_s_err = l_s_err * l_s_err;
-
-        // return std::tuple(r_long_est, l_s_est, r_long_err, l_s_err);
     };
 
     auto get_params = [L,e,me=1.0-e,num=e-e_s,l2num=std::log2(e-e_s)](long double ilgtz, long double q) {
@@ -137,22 +128,9 @@ ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L
 
     auto get_q = [&](double z) { return std::exp2(-z / l_s); };
 
-    // long double q = 0.9;
     long double ilgtz = 0.75;
     long double err = std::numeric_limits<double>::max();
-    // long double z = logit(ilogit_z);
-    // long double q = get_q(z);
-    // long double z_err = std::numeric_limits<double>::max();
-    // // long double q_err = std::numeric_limits<double>::max();
-    // // auto [r_long_est, l_s_est, r_err, l_err] = get_error(ilgtz, q);
-    // auto [r_long_est, err] = get_error(ilgtz, q);
-    // long double err = r_err + l_err;
-    // long double err = r_
     constexpr long double etol = std::numeric_limits<long double>::epsilon();
-    // long double ilgtz_a = 0.5;
-    // long double ilgtz_b = 1.0;
-    // // long double q_a = 0.0;
-    // // long double q_b = 1.0;
     long double _ = 0;
     long double __ = 0;
 
@@ -210,44 +188,6 @@ ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L
 
     print_fit(true);
 
-
-
-    // while ((q_a < q_b || ilgtz_a < ilgtz_b) && err > etol) {
-    // while (ilgtz_a < ilgtz_b && err > etol) {
-    //     // first, fit z given q
-    //     if (ilgtz_a < ilgtz_b) {
-    //         long double old_ilgtz = ilgtz;
-    //         std::tie(ilgtz, err, _, __) = brent_minimize(
-    //             [&](double ilgtz) {
-    //                 auto [_,__,r_err,l_err] = get_error(ilgtz, q);
-    //                 return r_err + l_err;
-    //             },
-    //             ilgtz_a, ilgtz_b,
-    //             etol
-    //         );
-
-    //         std::tie(r_long_est, l_s_est, r_err, l_err) = get_error(ilgtz, q);
-    //         z_err = std::abs(ilgtz - old_ilgtz);
-    //         print_fit(true);
-    //     }
-
-    //     // if (q_a < q_b) {
-    //     //     // then fit q given z
-    //     //     long double old_q = q;
-    //     //     std::tie(q, err, _, __) = brent_minimize(
-    //     //         [&](double q) {
-    //     //             auto [_,__,r_err,l_err] = get_error(ilgtz, q);
-    //     //             return r_err + l_err;
-    //     //         },
-    //     //         q_a, q_b,
-    //     //         etol
-    //     //     );
-    //     //     std::tie(r_long_est, l_s_est, r_err, l_err) = get_error(ilgtz, q);
-    //     //     q_err = std::abs(q - old_q);
-    //     //     print_fit(true);
-    //     // }
-    // }
-
     long double mean;
     long double l2p_i;
     std::tie(O, a, b, l2p_i, mean) = get_params(ilgtz, q);
@@ -256,29 +196,46 @@ ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L
     long double lp_i_c = log1mexp(lp_i);
     long double l2p_i_c = lp_i_c / M_LN2;
     long double l2s_m1 = std::log2(static_cast<long double>(alph_size - 1));
-    // long double l2s = std::log2(static_cast<long double>(alph_size));
-    // M = l2s + (std::log1p(-e_s) + lp_i_c) / M_LN2;
-    // X = std::log2(e_s) + l2s + (lp_i_c - ls_m1) / M_LN2;
+
     M = l2p_i_c + std::log1p(-e_s) / M_LN2;
     X = std::log2(e_s) - l2s_m1 + l2p_i_c;
+
+    long double me = SeqIndex::get_match_score();
 
     std::cout << "P(I) = " << std::exp2(l2p_i) << " 1-P(I) = " << std::exp2(l2p_i_c) << " E[L]: " << mean
               << "\nraw"
               << "\tM = " << M
-            //   << "\tM1 = " << M - seq_l2prob("A")
               << "\tX = " << X
-            //   << "\tX1 = " << X - seq_l2prob("A")
+              << "\tM1 = " << M + me
+              << "\tX1 = " << X + me
               << "\tO = " << O << "\tE_1(log term) = " << a << "\tE_2(lin term) = " << b
-            //   << "\nscaled"
-            //   << "\tM = 1.0\t\tX = " << X/M << "\tO = " << O/M << "\tE_1(log term) = " << a/M << "\tE_2(lin term) = " << b/M
               << std::endl;
 
-    // assert(M - seq_l2prob("A") > 0);
-    // assert(X - seq_l2prob("A") < 0);
+    assert(M + me > 0);
+    assert(X + me < 0);
     assert(M > X);
     assert(O <= 0);
     assert(a <= 0);
     assert(b <= 0);
+}
+
+ScoreModel ScoreModel::get_model_from_gaplog(const ScoreModel &a) {
+    assert(a.model_type == ScoreModel::GAP_LOG);
+    TwoPieceAffine fit = fit_two_piece_affine(
+        a.M, a.X, a.O, a.a, a.b,
+        3, true, true, SeqIndex::get_match_score()
+    );
+
+    std::cerr << "Best fit: " << fit.kl << "\tis_one_piece: " << fit.is_one_piece() << std::endl;
+
+    return ScoreModel(fit.match_s,
+                      fit.mismatch_s,
+                      fit.gap_open_s,
+                      fit.gap_ext_s,
+                      fit.gap_open2_s,
+                      fit.gap_ext2_s,
+                      fit.gap_open2_s * 2,
+                      0);
 }
 
 const std::array<std::string, 5> ScoreModel::model_type_str {

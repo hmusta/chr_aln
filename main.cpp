@@ -53,9 +53,11 @@ int main(int argc, char** argv) {
     finq.close();
     SeqIndex query_idx(query);
 
+    std::cout << std::endl;
+
     Diag target_diag = static_cast<ssize_t>(target.size()) - static_cast<ssize_t>(query.size());
 
-    ScoreModel score_model(1, -9, -16, -2, -41, -1, -82, 0);
+    // ScoreModel score_model(1, -9, -16, -2, -41, -1, -82, 0);
     // ScoreModel score_model(0.005, 0.007, 0.02, 26);
 
     double exp_mismatch_frac_between_mum_bp = 0.01;
@@ -67,14 +69,7 @@ int main(int argc, char** argv) {
     wfa::WFAligner::MemoryModel heuristics_model = wfa::WFAligner::MemoryLow;
     wfa::WFAligner::MemoryModel main_model = wfa::WFAligner::MemoryUltralow;
 
-    std::cout << score_model << std::endl;
-
-    // TODO: handle later
-    assert(score_model.inv_ext_p == 0);
-    assert(score_model.inv_ext_s == 0);
-    if (score_model.inv_ext_s != 0 || score_model.inv_ext_p != 0) {
-        throw std::runtime_error("Non-zero inversion extension not supported yet");
-    }
+    // std::cout << score_model << std::endl;
 
     /* Setting heuristics */
     // SOffset max_dist = std::numeric_limits<SOffset>::max();
@@ -107,7 +102,7 @@ int main(int argc, char** argv) {
     SeqIndex query_rc_idx(query_rc);
 
     std::cout << "Aligning: " << theader << " " << target.size() << " -> " << qheader
-              << " " << query.size() << "\t" << target_diag << "\n";
+              << " " << query.size() << "\t" << target_diag << "\n\n";
 
     assert(argc > 4);
     int nthreads = std::atoi(argv[4]);
@@ -161,7 +156,7 @@ int main(int argc, char** argv) {
             });
 
     std::cout << "Min. MUM length: " << min_mum_length << "\tAvg. MUM length: "
-              << static_cast<double>(total_mum_length) / mummer_ranges.size() << "\n";
+              << static_cast<double>(total_mum_length) / mummer_ranges.size() << "\n\n";
 
     if (min_mum_length < k) {
         throw std::runtime_error("Min. MUM length too short");
@@ -169,12 +164,24 @@ int main(int argc, char** argv) {
 
     ScoreModel score_model_log(0.005, 0.007, 0.02, 26);
     ChainScoreModel chain_score_model(score_model_log, min_mum_length, max_gap);
-    std::cout << chain_score_model << "\n";
+    std::cout << chain_score_model << "\n\n";
+
+    ScoreModel score_model = ScoreModel::get_model_from_gaplog(chain_score_model.get_connection_score_model(0.005, 0.007, 0.02, 26));
+    std::cout << score_model << "\n" << std::endl;
+
+    // TODO: handle later
+    assert(score_model.inv_ext_p == 0);
+    assert(score_model.inv_ext_s == 0);
+    if (score_model.inv_ext_s != 0 || score_model.inv_ext_p != 0) {
+        throw std::runtime_error("Non-zero inversion extension not supported yet");
+    }
 
     ChainScoreModel local_chain_score_model = min_mum_length != k
         ? ChainScoreModel(score_model_log, k, max_gap)
         : chain_score_model;
-    std::cout << local_chain_score_model << "\n";
+
+    if (min_mum_length != k)
+        std::cout << local_chain_score_model << "\n\n";
 
     bool is_rc = false;
 

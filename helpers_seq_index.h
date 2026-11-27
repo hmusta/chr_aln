@@ -36,6 +36,8 @@ struct SeqIndex {
         std::cerr << "Done indexing!" << std::endl;
     }
 
+    static long double get_match_score() { return -l2probs_kmer[1][init_kmer("A")]; }
+
     long double get_l2prob(size_t begin = 0,
                            size_t end = std::numeric_limits<size_t>::max()) const {
         if (end == std::numeric_limits<size_t>::max())

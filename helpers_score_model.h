@@ -190,6 +190,8 @@ struct ScoreModel {
     ScoreModel(Score m, Score x, Score o, Score e, Score io, Score ie, Score idf = 1)
         : ScoreModel(m, x, o, e, o, e, io, ie, idf) {}
 
+    static ScoreModel get_model_from_gaplog(const ScoreModel &a);
+
     const std::string& get_model_str() const {
         assert(model_type < model_type_str.size());
         return model_type_str[model_type];

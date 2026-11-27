@@ -8,6 +8,27 @@ struct Mass {
     long double sf;
 };
 
+ScoreModel ChainScoreModel::get_connection_score_model(long double e_s,
+                                                       long double e_i,
+                                                       long double e,
+                                                       size_t long_indel_cutoff) const {
+    long double s_odds = e_s / (1.0L - e_s);
+
+    long double e_s_p = get_sub_rate_est();
+    long double sp_odds = e_s_p / (1.0L - e_s_p);
+
+    long double rho = sp_odds / s_odds;
+
+    long double e_i_p = rho * e_i / (1.0L + (rho - 1.0L) * e_i);
+    long double e_p = rho * e / (1.0L + (rho - 1.0L) * e);
+
+    std::cerr << "e_s: " << e_s << "\te_i: " << e_i << "\te: " << e << "\tL: " << long_indel_cutoff << "\t->\t"
+              << "e_s': " << e_s_p << "\te_i': " << e_i_p << "\te': " << e_p
+              << std::endl;
+
+    return ScoreModel(e_s_p, e_i_p, e_p, long_indel_cutoff);
+}
+
 std::pair<std::vector<double>, double> generate_mismatch_scores(const ScoreModel &score_model, size_t min_len) {
     std::vector<double> est_mismatches(min_len, 0);
     OffsetVector<Mass> masses(min_len, Mass{.pmf=0.0L, .cmf=0.0L, .sf=1.0L});

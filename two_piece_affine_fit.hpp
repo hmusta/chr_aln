@@ -1,0 +1,333 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+/**
+ * Integer penalties for a two-piece affine gap model with match = 0, in the WFA
+ * convention: a mismatch costs x and a gap of length k costs
+ * min(o1 + e1 * k, o2 + e2 * k). If e1 == e2 the model is one-piece and o1 == o2.
+ *
+ * The *_s members hold an equivalent scoring model (match > 0, everything else <= 0)
+ * that maps back to exactly these penalties under
+ *   mismatch_p  = (match_s - mismatch_s) * 2
+ *   gap_open_p  = gap_open_s * -2          gap_ext_p  = match_s - gap_ext_s * 2
+ *   gap_open2_p = gap_open2_s * -2         gap_ext2_p = match_s - gap_ext2_s * 2
+ */
+struct TwoPieceAffine {
+    int x = 0;
+    int o1 = 0;
+    int e1 = 0;
+    int o2 = 0;
+    int e2 = 0;
+
+    double match_s = 0.0;
+    double mismatch_s = 0.0;
+    double gap_open_s = 0.0;
+    double gap_ext_s = 0.0;
+    double gap_open2_s = 0.0;
+    double gap_ext2_s = 0.0;
+
+    double scale = 0.0; // penalty units per bit
+    double kl = std::numeric_limits<double>::infinity(); // bits per alignment column
+    double kl_per_indel = std::numeric_limits<double>::infinity(); // kl / P(indel)
+
+    bool is_one_piece() const { return e1 == e2; }
+};
+
+/**
+ * Find the integer penalties closest to a log-affine (polylogarithm) scoring model,
+ * together with an equivalent scoring model.
+ *
+ * The input model assigns, per alignment column and in bits,
+ *   match:              M = log2((1 - P_I) * (1 - lambda))
+ *   mismatch:           X = log2((1 - P_I) * lambda / 3)
+ *   indel of length k:  O + E1 * log2(k) + E2 * k
+ * so that 2^M + 3 * 2^X + sum_k 2^(O + E1 * log2(k) + E2 * k) = 1, with E1 <= 0 the
+ * (negated) power-law exponent and E2 < 0 the log2 of the exponential cutoff.
+ *
+ * Each candidate (x, o1, e1, o2, e2) together with a scale sigma (penalty units per bit)
+ * implies a distribution over the same column events, in which gap lengths follow a
+ * maximum of two geometrics. The function minimises the KL divergence from the input
+ * model to that implied distribution, optimising sigma separately for every candidate,
+ * since multiplying all penalties by a constant leaves the model unchanged.
+ *
+ * Scores. All score sets with mismatch_s = match_s - x / 2, gap_open_s = -o / 2 and
+ * gap_ext_s = (match_s - e) / 2 give the same penalties, so match_s is free. Any
+ * match_s in (0, e2) keeps both gap extension scores strictly negative.
+ *  - integer_scores == false: match_s is the match log-odds implied by the fitted
+ *    model, sigma * (h + M') / 2 in score units (which are half penalty units), rounded
+ *    down to a multiple of 1/64. Every score is then a dyadic rational, so the
+ *    conversion above is exact in floating point and survives a truncating cast.
+ *  - integer_scores == true: all scores are integers. That requires x, o1 and o2 to be
+ *    even and e1, e2 and match_s to share parity, so the search is restricted to such
+ *    penalties. match_s is e2 - 2, the valid integer closest to the implied match
+ *    log-odds (which is just below e2), so gap_ext2_s = (match_s - e2) / 2 = -1.
+ *    This needs e2 >= 3; e2 = 1 and e2 = 2 only admit gap_ext2_s = 0.
+ *
+ * @param e2               extension penalty of the long-gap piece; fixes the scale and
+ *                         hence the magnitude of all penalties (WFA cost grows with it);
+ *                         must be at least 3 if integer_scores is set
+ * @param allow_two_piece  if false, only one-piece models (e1 == e2) are considered
+ * @param integer_scores   restrict to penalties reachable from integer scores (see above)
+ * @param h                background cost of one base in bits (2 for uniform DNA); half
+ *                         the match log-odds h + M is charged per gap base when
+ *                         converting to match = 0 penalties
+ * @param max_len          cap on the gap lengths summed over
+ */
+inline TwoPieceAffine fit_two_piece_affine(double M,
+                                           double X,
+                                           double O,
+                                           double E1,
+                                           double E2,
+                                           int e2 = 1,
+                                           bool allow_two_piece = true,
+                                           bool integer_scores = false,
+                                           double h = 2.0,
+                                           size_t max_len = size_t(1) << 22) {
+    if (!(E2 < 0.0) || E1 > 0.0 || e2 < 1)
+        throw std::invalid_argument("fit_two_piece_affine: need E2 < 0, E1 <= 0, e2 >= 1");
+
+    if (integer_scores && e2 < 3)
+        throw std::invalid_argument(
+                "fit_two_piece_affine: integer scores with gap_ext2_s < 0 need e2 >= 3");
+
+    const double inf = std::numeric_limits<double>::infinity();
+    const double ln2 = std::log(2.0);
+
+    // lengths 1..K hold all but a 2^-64 fraction of the cutoff's mass
+    const size_t K = std::max<size_t>(
+            2, std::min(max_len, static_cast<size_t>(std::ceil(64.0 / -E2))));
+
+    // true distribution over column events, renormalised to guard against rounding
+    double pi_m = std::exp2(M);
+    double pi_x = 3.0 * std::exp2(X);
+    std::vector<double> pk(K + 1, 0.0);
+    double total = pi_m + pi_x;
+    for (size_t k = 1; k <= K; ++k) {
+        const double kd = static_cast<double>(k);
+        pk[k] = std::exp2(O + E1 * std::log2(kd) + E2 * kd);
+        total += pk[k];
+    }
+    pi_m /= total;
+    pi_x /= total;
+
+    // s0[j] = sum_{k <= j} pk, s1[j] = sum_{k <= j} k * pk, neg_h = sum_k pk * log2(pk)
+    std::vector<double> s0(K + 1, 0.0);
+    std::vector<double> s1(K + 1, 0.0);
+    double neg_h = 0.0;
+    for (size_t k = 1; k <= K; ++k) {
+        pk[k] /= total;
+        s0[k] = s0[k - 1] + pk[k];
+        s1[k] = s1[k - 1] + static_cast<double>(k) * pk[k];
+        if (pk[k] > 0.0)
+            neg_h += pk[k] * std::log2(pk[k]);
+    }
+    const double p_indel = s0[K];
+    if (!(p_indel > 0.0) || !(p_indel < 1.0))
+        throw std::invalid_argument("fit_two_piece_affine: indel probability not in (0, 1)");
+
+    // Real-valued starting point in match = 0 penalties (bits): the gap cost is
+    // -O + c * log2(k) + beta * k. Split lengths at a breakpoint, take the tangent at the
+    // mean length of each side, and move the breakpoint to where the tangents cross.
+    const double c = -E1;
+    const double beta = -E2 + (h + M) / 2.0;
+    double m1 = s1[K] / p_indel;
+    double m2 = m1;
+    if (c > 0.0) {
+        double kstar = m1;
+        for (int it = 0; it < 200; ++it) {
+            const size_t kappa
+                    = std::min(K - 1, std::max<size_t>(1, static_cast<size_t>(kstar)));
+            const double upper = s0[K] - s0[kappa];
+            if (!(upper > 0.0))
+                break;
+
+            const double lo_mean = s1[kappa] / s0[kappa];
+            const double hi_mean = (s1[K] - s1[kappa]) / upper;
+            if (!(hi_mean > lo_mean))
+                break;
+
+            m1 = lo_mean;
+            m2 = hi_mean;
+            const double next = m1 * m2 * std::log(m2 / m1) / (m2 - m1);
+            if (std::abs(next - kstar) < 1e-9)
+                break;
+
+            kstar = next;
+        }
+    }
+    const auto tangent_open = [&](double m) { return -O + c * (std::log2(m) - 1.0 / ln2); };
+    const auto tangent_ext = [&](double m) { return beta + c / (m * ln2); };
+    const double o1_real = tangent_open(m1);
+    const double o2_real = tangent_open(m2);
+    const double e1_real = tangent_ext(m1);
+    const double e2_real = tangent_ext(m2);
+    const double x_real = M - X;
+    const double sigma0 = static_cast<double>(e2) / e2_real;
+
+    // Model implied by the penalties at scale sigma: mismatch rate lambda, indel
+    // probability w and half the match log-odds half_a (in bits). w and half_a depend
+    // on each other, so iterate. Returns false if the length distribution does not sum.
+    struct Implied {
+        double lambda;
+        double w;
+        double half_a;
+        size_t kappa; // piece 1 is the cheaper one for k <= kappa
+    };
+    const auto implied = [&](int x, int o1, int e1, int o2, double sigma, Implied& out) {
+        out.kappa = e1 == e2 ? 0 : std::min(K, static_cast<size_t>((o2 - o1) / (e1 - e2)));
+        out.lambda = 3.0 / (3.0 + std::exp2(x / sigma));
+        out.w = p_indel;
+        const double kd = static_cast<double>(out.kappa);
+        for (int it = 0; it < 6; ++it) {
+            out.half_a = (h + std::log2((1.0 - out.w) * (1.0 - out.lambda))) / 2.0;
+            const double l1 = out.half_a - e1 / sigma;
+            const double l2 = out.half_a - e2 / sigma;
+            if (!(l2 < 0.0))
+                return false;
+
+            const double r1 = std::exp2(l1);
+            const double r2 = std::exp2(l2);
+            const double w1 = out.kappa == 0
+                    ? 0.0
+                    : std::exp2(-o1 / sigma) * r1 * (1.0 - std::pow(r1, kd)) / (1.0 - r1);
+            const double w2 = std::exp2(-o2 / sigma) * std::pow(r2, kd + 1.0) / (1.0 - r2);
+            out.w = w1 + w2;
+            if (!(out.w < 1.0))
+                return false;
+        }
+        return true;
+    };
+
+    // KL divergence from the true model to the implied one
+    const auto divergence = [&](int x, int o1, int e1, int o2, double sigma) {
+        Implied q;
+        if (!implied(x, o1, e1, o2, sigma, q))
+            return inf;
+
+        const double weighted_cost = o1 * s0[q.kappa] + e1 * s1[q.kappa]
+                + o2 * (s0[K] - s0[q.kappa]) + e2 * (s1[K] - s1[q.kappa]);
+        return pi_m * std::log2(pi_m / ((1.0 - q.w) * (1.0 - q.lambda)))
+                + pi_x * std::log2(pi_x / ((1.0 - q.w) * q.lambda))
+                + neg_h + weighted_cost / sigma - q.half_a * s1[K];
+    };
+
+    // best scale for fixed integer penalties: coarse grid, then golden-section search
+    const auto best_scale = [&](int x, int o1, int e1, int o2) {
+        const int grid = 32;
+        const double lo = 0.9 * sigma0;
+        const double step = 0.2 * sigma0 / grid;
+        double best_d = inf;
+        int best_i = -1;
+        for (int i = 0; i <= grid; ++i) {
+            const double d = divergence(x, o1, e1, o2, lo + step * i);
+            if (d < best_d) {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        if (best_i < 0)
+            return std::make_pair(inf, sigma0);
+
+        const double ratio = 0.5 * (std::sqrt(5.0) - 1.0);
+        double a = lo + step * std::max(best_i - 1, 0);
+        double b = lo + step * std::min(best_i + 1, grid);
+        for (int it = 0; it < 60; ++it) {
+            const double p = b - ratio * (b - a);
+            const double q = a + ratio * (b - a);
+            if (divergence(x, o1, e1, o2, p) < divergence(x, o1, e1, o2, q)) {
+                b = q;
+            } else {
+                a = p;
+            }
+        }
+        const double sigma = 0.5 * (a + b);
+        const double d = divergence(x, o1, e1, o2, sigma);
+        return d < best_d ? std::make_pair(d, sigma)
+                          : std::make_pair(best_d, lo + step * best_i);
+    };
+
+    // With integer scores, x and the opening penalties must be even and e1 must have the
+    // parity of e2, so those loops advance in steps of two from an even start.
+    const int stride = integer_scores ? 2 : 1;
+    const auto round_up_even = [](int v) { return v + (v & 1); };
+
+    const int x_mid = static_cast<int>(std::lround(sigma0 * x_real));
+    const int x_lo = integer_scores ? round_up_even(std::max(2, x_mid - 2))
+                                    : std::max(1, x_mid - 1);
+    const int x_hi = integer_scores ? x_mid + 2 : x_mid + 1;
+    const int o_floor = std::max(0, static_cast<int>(std::floor(sigma0 * o1_real)) - 4);
+    const int o_lo = integer_scores ? round_up_even(o_floor) : o_floor;
+    const int o_hi = static_cast<int>(std::ceil(sigma0 * o2_real)) + 4;
+    const int e1_hi = !allow_two_piece
+            ? e2
+            : e2 + std::max(2, static_cast<int>(std::ceil(sigma0 * (e1_real - e2_real))) + 1);
+
+    TwoPieceAffine best;
+    for (int e1 = e2; e1 <= e1_hi; e1 += stride) {
+        for (int x = x_lo; x <= x_hi; x += stride) {
+            for (int o1 = o_lo; o1 <= o_hi; o1 += stride) {
+                // one piece: o2 == o1; two pieces: the crossover must be at k >= 1
+                const int o2_lo = e1 == e2 ? o1 : o1 + (e1 - e2);
+                const int o2_hi = e1 == e2 ? o1 : o_hi;
+                for (int o2 = o2_lo; o2 <= o2_hi; o2 += stride) {
+                    // A common factor means the same model exists at a smaller scale.
+                    // With integer scores that smaller model may not be representable.
+                    if (!integer_scores
+                            && std::gcd(std::gcd(std::gcd(x, o1), std::gcd(e1, o2)), e2) > 1)
+                        continue;
+
+                    const auto [d, sigma] = best_scale(x, o1, e1, o2);
+                    if (d < best.kl) {
+                        best.x = x;
+                        best.o1 = o1;
+                        best.e1 = e1;
+                        best.o2 = o2;
+                        best.e2 = e2;
+                        best.scale = sigma;
+                        best.kl = d;
+                    }
+                }
+            }
+        }
+    }
+
+    if (!std::isfinite(best.kl))
+        throw std::runtime_error("fit_two_piece_affine: no valid integer model found");
+
+    best.kl_per_indel = best.kl / p_indel;
+
+    // Equivalent scores. match_s < e2 <= e1 keeps both gap extension scores negative:
+    // without integer scores it is the implied match log-odds in score units,
+    // sigma * half_a, which is strictly below e2 for any valid model; with integer
+    // scores it is the closest integer below e2 that has the parity of e2.
+    if (integer_scores) {
+        best.match_s = static_cast<double>(e2 - 2);
+    } else {
+        Implied q;
+        implied(best.x, best.o1, best.e1, best.o2, best.scale, q);
+        best.match_s = std::max(1.0, std::floor(best.scale * q.half_a * 64.0)) / 64.0;
+    }
+    best.mismatch_s = best.match_s - best.x / 2.0;
+    best.gap_open_s = -best.o1 / 2.0;
+    best.gap_ext_s = (best.match_s - best.e1) / 2.0;
+    best.gap_open2_s = -best.o2 / 2.0;
+    best.gap_ext2_s = (best.match_s - best.e2) / 2.0;
+
+    // every quantity above is a dyadic rational, so the round trip must be exact
+    if ((best.match_s - best.mismatch_s) * 2 != best.x || best.gap_open_s * -2 != best.o1
+            || best.match_s - best.gap_ext_s * 2 != best.e1
+            || best.gap_open2_s * -2 != best.o2
+            || best.match_s - best.gap_ext2_s * 2 != best.e2 || !(best.match_s > 0.0)
+            || !(best.mismatch_s < 0.0) || !(best.gap_ext_s < 0.0) || !(best.gap_ext2_s < 0.0))
+        throw std::logic_error("fit_two_piece_affine: scores do not reproduce penalties");
+
+    return best;
+}

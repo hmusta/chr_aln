@@ -36,6 +36,11 @@ struct ChainScoreModel {
                     size_t min_seed_len,
                     size_t mx_gap = max_offset);
 
+    ScoreModel get_connection_score_model(long double e_s,
+                                          long double e_i,
+                                          long double e,
+                                          size_t long_indel_cutoff) const;
+
     long double get_mismatch_score_logodds(const SeqIndex &idx, std::string_view seq) const;
 
     long double get_match_score_logodds(const SeqIndex &idx, std::string_view seq) const;
