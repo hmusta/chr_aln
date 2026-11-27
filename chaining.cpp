@@ -265,7 +265,7 @@ long double ChainScoreModel::get_mismatch_score_logodds(const SeqIndex &idx, std
     assert(est_nmm <= seq.size());
     long double est_nm = static_cast<long double>(seq.size()) - est_nmm;
 
-    return est_nm * x + est_nmm * m + idx.get_entropy(seq);
+    return est_nmm * x + est_nm * m + idx.get_entropy(seq);
 }
 
 long double ChainScoreModel::get_match_score_logodds(const SeqIndex &idx, std::string_view seq) const {
@@ -1369,6 +1369,13 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                 );
                 assert(mum.check_equal(target, query, query_rc));
             });
+
+            // prev_covered is from anchors that compute_invs() has already trimmed, so
+            // trim the new ones before comparing. Its endpoints have to be in the same
+            // coordinates as its anchors for that
+            local_chain[0].shift_start(ti_1, qi_1);
+            local_chain.back().shift_start(ti_1, qi_1);
+            compute_invs(target, query, query_rc, local_chain);
 
             SOffset new_covered = local_chain[1].size();
             for (size_t j = 2; j < local_chain.size() - 1; ++j) {

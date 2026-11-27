@@ -285,8 +285,141 @@ TEST(ChainingTest, NoShortInvBetweenOverlappingForwardSeeds) {
     EXPECT_EQ(4u, chain.size());
 }
 
+// The chain only has the first of the two reverse-complement seeds of an inversion, so
+// reseeding the gap after it has to add the second one.
+TEST(ChainingTest, ReseedTwoSeedInv) {
+    std::string shared_prefix = "TTTAGGATTGCAGATGATTTTGCTTTTAGTTATATTTTCCACACACTGTCCAGAATTACC";
+    std::string middle = "AGATGTTATACACAAAATGTCGAGCAGACTTCACTTGAGAAAACATTCTTTCTCAGGATTGCTGTGACGTGTAGGAGTATGAGCATAGCAGCATAGATGTTATACACAAAATGTCGAGCAGACTTCACTTGAGAAAACATTCTTTCTCAGGATTGCTGTGACGTGTAGGAGTATGAGCATAGCAGCAT";
+    std::string shared_suffix = "CCAGTCACAACCTGCAATTGTGCGGCAAAGTGCAGCAAAGTATTTCCTAAATCTGCAAAC";
+
+    // a substitution splits the inversion into two seeds
+    const SOffset split = middle.size() / 2;
+    std::string query_middle = middle;
+    query_middle[split] = query_middle[split] == 'A' ? 'C' : 'A';
+    query_middle = reverse_complement(query_middle);
+
+    std::string target = shared_prefix + middle + shared_suffix;
+    std::string query = shared_prefix + query_middle + shared_suffix;
+    std::string query_rc = reverse_complement(query);
+    SeqIndex target_idx(target);
+    SeqIndex query_idx(query);
+    SeqIndex query_rc_idx(query_rc);
+
+    const SOffset inv_begin = shared_prefix.size();
+    const SOffset inv_end = inv_begin + middle.size();
+
+    Ranges begin(0, 0, false, 0, 0, false);
+    Ranges prefix(0, inv_begin, false, 0, inv_begin, false);
+    Ranges inv_first(inv_begin, inv_begin + split, false, inv_end - split, inv_end, true);
+    Ranges inv_second(inv_begin + split + 1, inv_end, false, inv_begin, inv_end - split - 1, true);
+    Ranges suffix(inv_end, target.size(), false, inv_end, query.size(), false);
+    Ranges end(target.size(), target.size(), false, query.size(), query.size(), false);
+
+    std::vector<Ranges> chain { begin, prefix, inv_first, suffix, end };
+    auto [inv_starts, inv_ends] = compute_invs(target, query, query_rc, chain);
+
+    SOffset k = 31;
+    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), k);
+    bool check_inversions = true;
+
+    reseed_large_gaps(target_idx, query_idx, query_rc_idx, chain_score_model, chain, inv_starts, inv_ends, k,
+                      [](SOffset, SOffset) { return true; }, 0.01, check_inversions);
+
+    std::vector<Ranges> expected { begin, prefix, inv_first, inv_second, suffix, end };
+    ASSERT_EQ(expected, chain) << ::testing::PrintToString(chain);
+
+    for (const auto &range : chain) {
+        EXPECT_TRUE(range.check_equal(target, query, query_rc)) << range;
+        EXPECT_EQ(0, range.left_trim) << range;
+        EXPECT_EQ(0, range.right_trim) << range;
+    }
+
+    size_t n = chain.size();
+    EXPECT_EQ(std::vector<size_t>({ n, n, 2, 2, n, n }), inv_starts);
+    EXPECT_EQ(std::vector<size_t>({ n, n, 3, 3, n, n }), inv_ends);
+}
+
+// The chain only has a piece from the middle of an inversion, and a forward stretch that
+// it doesn't have either follows the inversion. The seed for that stretch reaches one
+// base into the inversion, in the target and in the query, so the reverse-complement
+// seeds that reseeding adds have to be trimmed there.
+TEST(ChainingTest, ReseedTrimsInvBeforeForwardSeed) {
+    std::string shared_prefix = "TTTAGGATTGCAGATGATTTTGCTTTTAGTTATATTTTCCACACACTGTCCAGAATTACC";
+    std::string middle = "AGATGTTATACACAAAATGTCGAGCAGACTTCACTTGAGAAAACATTCTTTCTCAGGATTGCTGTGACGTGTAGGAGTATGAGCATAGCAGCATAGATGTTATACACAAAATGTCGAGCAGACTTCACTTGAGAAAACATTCTTTCTCAGGATTGCTGTGACGTGTAGGAGTATGAGCATAGCAGCAT";
+    std::string shared_forward = "GGCATCGTTACGCTAGGATCCAATGCGTACGATTGCACCGTTAGCATGCAAGTCCGATAC";
+    std::string shared_suffix = "CCAGTCACAACCTGCAATTGTGCGGCAAAGTGCAGCAAAGTATTTCCTAAATCTGCAAAC";
+
+    // a substitution splits the inversion into two seeds
+    const SOffset split = middle.size() / 2;
+    std::string query_middle = middle;
+    query_middle[split] = query_middle[split] == 'A' ? 'C' : 'A';
+    query_middle = reverse_complement(query_middle);
+
+    std::string target = shared_prefix + middle + shared_forward + shared_suffix;
+    std::string query = shared_prefix + query_middle + shared_forward + shared_suffix;
+    std::string query_rc = reverse_complement(query);
+    SeqIndex target_idx(target);
+    SeqIndex query_idx(query);
+    SeqIndex query_rc_idx(query_rc);
+
+    const SOffset inv_begin = shared_prefix.size();
+    const SOffset inv_end = inv_begin + middle.size();
+    const SOffset suffix_begin = inv_end + shared_forward.size();
+
+    Ranges begin(0, 0, false, 0, 0, false);
+    Ranges prefix(0, inv_begin, false, 0, inv_begin, false);
+    Ranges inv_piece(inv_begin + 20, inv_begin + 80, false, inv_end - 80, inv_end - 20, true);
+    Ranges suffix(suffix_begin, target.size(), false, suffix_begin, query.size(), false);
+    Ranges end(target.size(), target.size(), false, query.size(), query.size(), false);
+
+    // the inversion ends in the reverse complement of its first base, so the forward
+    // seed after it starts one base early
+    ASSERT_EQ(target[inv_end - 1], query[inv_end - 1]);
+    ASSERT_NE(target[inv_end - 2], query[inv_end - 2]);
+
+    // what reseeding should add: the two seeds of the inversion without the base that
+    // the forward seed takes from each of them, and the forward seed
+    Ranges inv_first(inv_begin + 1, inv_begin + split, false, inv_end - split, inv_end - 1, true);
+    Ranges inv_second(inv_begin + split + 1, inv_end - 1, false, inv_begin + 1, inv_end - split - 1, true);
+    Ranges forward(inv_end - 1, suffix_begin, false, inv_end - 1, suffix_begin, false);
+
+    std::vector<Ranges> chain { begin, prefix, inv_piece, suffix, end };
+    for (const auto &range : chain) {
+        ASSERT_TRUE(range.check_equal(target, query, query_rc)) << range;
+    }
+
+    auto [inv_starts, inv_ends] = compute_invs(target, query, query_rc, chain);
+
+    SOffset k = 31;
+    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), k);
+    bool check_inversions = true;
+
+    reseed_large_gaps(target_idx, query_idx, query_rc_idx, chain_score_model, chain, inv_starts, inv_ends, k,
+                      [](SOffset, SOffset) { return true; }, 0.01, check_inversions);
+
+    std::vector<Ranges> expected { begin, prefix, inv_first, inv_second, forward, suffix, end };
+    ASSERT_EQ(expected, chain) << ::testing::PrintToString(chain);
+
+    for (const auto &range : chain) {
+        EXPECT_TRUE(range.check_equal(target, query, query_rc)) << range;
+    }
+
+    // each seed of the inversion is trimmed once: the opening seed at its start, which
+    // overlaps the forward seed in the query, and the closing seed at its end, which
+    // overlaps it in the target
+    EXPECT_EQ(1, chain[2].left_trim);
+    EXPECT_EQ(0, chain[2].right_trim);
+    EXPECT_EQ(0, chain[3].left_trim);
+    EXPECT_EQ(1, chain[3].right_trim);
+
+    size_t n = chain.size();
+    EXPECT_EQ(std::vector<size_t>({ n, n, 2, 2, n, n, n }), inv_starts);
+    EXPECT_EQ(std::vector<size_t>({ n, n, 3, 3, n, n, n }), inv_ends);
+}
+
 TEST(ChainingTest, MismatchScoring) {
     std::string seq = "GCTAGCTAGTAGCGATCTTGTATATATAAAGCTAGTGACGCATACGTGACGTGAGGAGAGGGGAGCATTACG";
+    assert(seq.size() >= (entropy_k + 1) * 2);
     SeqIndex idx(seq);
 
     ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 31);
@@ -297,7 +430,7 @@ TEST(ChainingTest, MismatchScoring) {
     long double all_mismatch = chain_score_model.get_mismatch_score_logodds(idx, seq);
     EXPECT_GT(all_match, all_mismatch);
 
-    for (size_t i = 1; i < seq.size() - 1; ++i) {
+    for (size_t i = entropy_k + 1; i < seq.size() - entropy_k - 1; ++i) {
         std::string_view seq_prefix(seq.data(), i);
         std::string_view seq_suffix(seq.data() + i, seq.size() - i);
 
