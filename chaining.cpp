@@ -478,14 +478,39 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
             SOffset o1 = rend_b - std::max(rbegin_b, rend_a);
             SOffset o2 = qend_b - std::max(qbegin_b, qend_a);
 
+            // the part of b that is left after removing what overlaps with a
             SOffset overlap = std::min(o1, o2);
+            SOffset rbegin_trim = rbegin_b;
+            SOffset rend_trim = rend_b;
+            SOffset qend_trim = qend_b;
+
+            if (qorientation_b) {
+                // the target of a overlaps the start of an inverted b, but the query of
+                // a overlaps the end of it, so compute_invs() trims b on both sides
+                SOffset start_trim = mum_length_b - o1;
+                SOffset end_trim = mum_length_b - o2;
+                overlap = mum_length_b - start_trim - end_trim;
+
+                // nothing is left of b, and since its query reaches a, no further
+                // anchor can extend the inversion either
+                if (overlap <= 0)
+                    return 0;
+
+                rbegin_trim = rbegin_b + start_trim;
+                rend_trim = rend_b - end_trim;
+
+                // the query after a and before the inversion ends where the query of
+                // what is left of b begins
+                qend_trim = qbegin_b + end_trim + overlap;
+            }
+
             assert(overlap >= 0);
             assert(mum_length_b == 0 || overlap > 0);
 
-            ChainScore gap_score = get_gap_score(rend_a, rend_b, qend_a, qend_b, overlap)
-                                    + get_mismatch_score(rend_a, rbegin_b, rend_b, qend_a, qend_b, overlap);
+            ChainScore gap_score = get_gap_score(rend_a, rend_trim, qend_a, qend_trim, overlap)
+                                    + get_mismatch_score(rend_a, rbegin_trim, rend_trim, qend_a, qend_trim, overlap);
 
-            ChainScore overlap_score_adj = get_overlap_score(*it_b, overlap, rend_b);
+            ChainScore overlap_score_adj = get_overlap_score(*it_b, overlap, rend_trim);
 
             ChainScore base_chain_score = chain_score_a;
             if (qorientation_b) {
@@ -544,7 +569,6 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
             auto prev_it = dp_table[dp_table[start_inv_a].last_inv].it;
             assert(!prev_it->qorientation);
             SOffset prev_qend = prev_it->qend;
-            SOffset prev_rend = prev_it->rend;
 
             size_t i_prev = prev_it - ranges.begin();
             size_t i_start = dp_table[start_inv_a].it - ranges.begin();
@@ -554,16 +578,17 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
             assert(ranges[i_start].qorientation);
             assert(ranges[i_end].qorientation);
 
-            SOffset rbegin_start = ranges[i_start].rbegin;
-            assert(prev_it->rbegin <= rbegin_start);
-            assert(prev_it->size() == 0 || prev_it->rbegin < rbegin_start);
-            assert(prev_rend < ranges[i_start].rend);
+            assert(prev_it->rbegin <= ranges[i_start].rbegin);
+            assert(prev_it->size() == 0 || prev_it->rbegin < ranges[i_start].rbegin);
+            assert(prev_it->rend < ranges[i_start].rend);
             assert(prev_it->qbegin <= ranges[i_start].qbegin);
             assert(prev_it->size() == 0 || prev_it->qbegin < ranges[i_start].qbegin);
             assert(prev_qend < ranges[i_start].qend);
 
-            // if the last forward anchor touched or overlapped with opening RC anchor, there's nowhere to go
-            if (prev_rend >= rbegin_start || prev_qend >= qbegin_a)
+            // the last forward anchor may touch or overlap the inversion, as long as
+            // something is left of b once it is trimmed. If the query of that anchor
+            // reaches a, then nothing can be, since the query of b has to end before a
+            if (prev_qend >= qbegin_a)
                 return 0;
 
             auto [ql_1, query_w_1, query_rc_w_1, target_w_1, mum_length_1, q_begin, t_begin, eml_1]
@@ -603,8 +628,11 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
                 if (end_suffix_trim >= ranges[i_end].size())
                     return 0;
 
-                // these next two ensure that both begin and end coordinates advance after trimming
+                // these next ones ensure that both begin and end coordinates advance after trimming
                 if (dp_table[i].it - ranges.begin() == static_cast<SOffset>(i_start) && ranges[i_start].rbegin + static_cast<SOffset>(start_prefix_trim) >= ranges[i_end].rbegin)
+                    return 0;
+
+                if (dp_table[i].it - ranges.begin() == static_cast<SOffset>(i_start) && ranges[i_start].qend - static_cast<SOffset>(start_prefix_trim) <= ranges[i_end].qend)
                     return 0;
 
                 assert(ranges[dp_table[j].it - ranges.begin()].qbegin < ranges[dp_table[i].it - ranges.begin()].qbegin);
@@ -627,15 +655,28 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
             assert(overlap >= 0);
             assert(mum_length_b == 0 || overlap > 0);
 
+            // if the inversion closes at b, compute_invs() trims end_suffix_trim bases
+            // off the end of it
+            SOffset overlap_trim = overlap - static_cast<SOffset>(end_suffix_trim);
+
+            // b is only trimmed when its query reaches the last forward anchor, and
+            // then no further anchor can extend the inversion, so it has to close at b
+            if (overlap_trim <= 0)
+                return 0;
+
+            // the query between b and a starts after the part of b that is left
             ChainScore gap_score = get_gap_score(rend_a, rend_b, qbegin_b, qbegin_a, overlap)
-                                    + get_mismatch_score(rend_a, rbegin_b, rend_b, qbegin_b, qbegin_a, overlap);
+                                    + get_mismatch_score(rend_a, rbegin_b, rend_b, qbegin_b + overlap, qbegin_a + overlap, overlap);
 
             ChainScore overlap_score_adj = get_overlap_score(*it_b, overlap, rend_b);
+            ChainScore overlap_trim_score_adj = get_overlap_score(*it_b, overlap_trim, rend_b - static_cast<SOffset>(end_suffix_trim));
 
-            ChainScore chain_score = chain_score_inv_a
+            ChainScore chain_score_open = chain_score_inv_a
                     + gap_score
-                    + get_inv_score.operator()<false>(qbegin_b, qbegin_a)
-                    + overlap_score_adj;
+                    + get_inv_score.operator()<false>(qbegin_b, qbegin_a);
+
+            // b is scored untrimmed here, since a further anchor may extend the inversion
+            ChainScore chain_score = chain_score_open + overlap_score_adj;
 
             SOffset t_end = t_begin + target_w_1.size() + eml_1;
             SOffset q_end = q_begin + query_w_1.size() + eml_1;
@@ -646,8 +687,11 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
 
             ChainScore close_overlap_score_adj = get_overlap_score(ranges[i_start], eml_1, t_end);
 
-            if (chain_score + close_overlap_score_adj + close_gap_score > chain_score_b) {
-                chain_score_b = chain_score + close_overlap_score_adj + close_gap_score;
+            ChainScore chain_score_close = chain_score_open + overlap_trim_score_adj
+                    + close_overlap_score_adj + close_gap_score;
+
+            if (chain_score_close > chain_score_b) {
+                chain_score_b = chain_score_close;
                 last_b = i;
                 last_op_b = LastOp::INVERTED;
 

@@ -144,6 +144,71 @@ TEST(ChainingTest, Overlap) {
     EXPECT_EQ(5u, chain.size());
 }
 
+// An inversion made of two reverse-complement seeds. The forward seed before it either
+// touches it or is one base away, and its opening and closing seeds either end at the
+// forward seeds around it or overlap them.
+TEST(ChainingTest, TwoSeedInv) {
+    std::string shared_prefix = "TTTAGGATTGCAGATGATTTTGCTTTTAGTTATATTTTCCACACACTGTCCAGAATTACC";
+    std::string middle = "AGATGTTATACACAAAATGTCGAGCAGACTTCACTTGAGAAAACATTCTTTCTCAGGATTGCTGTGACGTGTAGGAGTATGAGCATAGCAGCATAGATGTTATACACAAAATGTCGAGCAGACTTCACTTGAGAAAACATTCTTTCTCAGGATTGCTGTGACGTGTAGGAGTATGAGCATAGCAGCAT";
+    std::string shared_suffix = "CCAGTCACAACCTGCAATTGTGCGGCAAAGTGCAGCAAAGTATTTCCTAAATCTGCAAAC";
+
+    // a substitution splits the inversion into two seeds
+    const SOffset split = middle.size() / 2;
+    std::string query_middle = middle;
+    query_middle[split] = query_middle[split] == 'A' ? 'C' : 'A';
+    query_middle = reverse_complement(query_middle);
+
+    for (SOffset gap : { 0, 1 }) {
+        // a substitution before the inversion separates it from the forward seed
+        std::string target = shared_prefix + std::string(gap, 'G') + middle + shared_suffix;
+        std::string query = shared_prefix + std::string(gap, 'T') + query_middle + shared_suffix;
+        std::string query_rc = reverse_complement(query);
+        SeqIndex target_idx(target);
+        SeqIndex query_idx(query);
+        SeqIndex query_rc_idx(query_rc);
+
+        ASSERT_EQ(target.size(), query.size());
+
+        const SOffset inv_begin = shared_prefix.size() + gap;
+        const SOffset inv_end = inv_begin + middle.size();
+
+        for (SOffset seed_overlap : { 0, 2 }) {
+            SCOPED_TRACE("gap: " + std::to_string(gap) + ", seed overlap: " + std::to_string(seed_overlap));
+
+            std::vector<Ranges> ranges;
+            ranges.emplace_back(0, shared_prefix.size(), false,
+                                0, shared_prefix.size(), false);
+            ranges.emplace_back(inv_begin - seed_overlap, inv_begin + split, false,
+                                inv_end - split, inv_end + seed_overlap, true);
+            ranges.emplace_back(inv_begin + split + 1, inv_end + seed_overlap, false,
+                                inv_begin - seed_overlap, inv_end - split - 1, true);
+            ranges.emplace_back(inv_end, target.size(), false,
+                                inv_end, query.size(), false);
+
+            // the overlapping seeds are not exact matches
+            if (!seed_overlap) {
+                for (const auto &range : ranges) {
+                    ASSERT_TRUE(range.check_equal(target, query, query_rc)) << range;
+                }
+            }
+
+            ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 31);
+            bool check_inversions = true;
+
+            auto [chain, chain_score]
+                    = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, check_inversions);
+
+            ASSERT_EQ(6u, chain.size()) << ::testing::PrintToString(chain);
+            EXPECT_EQ(0u, chain.front().size());
+            EXPECT_EQ(0u, chain.back().size());
+
+            for (size_t i = 0; i < ranges.size(); ++i) {
+                EXPECT_EQ(ranges[i], chain[i + 1]) << i;
+            }
+        }
+    }
+}
+
 // An (AAT)n(ATT)m microsatellite is its own reverse complement, so an indel in it
 // produces a reverse-complement seed across the AAT/ATT junction that overlaps the
 // forward seeds on both sides. Only the few bases between those forward seeds are
