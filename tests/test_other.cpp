@@ -2,6 +2,7 @@
 
 #include "helpers.hpp"
 
+#include <algorithm>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -342,6 +343,40 @@ TEST(RangesTest, RcRangesRoundTrips) {
     EXPECT_EQ(r, twice[0]);
     EXPECT_EQ(r.left_trim, twice[0].left_trim);
     EXPECT_EQ(r.right_trim, twice[0].right_trim);
+}
+
+// Three anchors for the same target interval, as a repeat gives when the query has it
+// once on the forward strand and twice as a reverse complement. Anchors for the same
+// target interval are ordered by ascending query position, unless both of them are
+// reverse-complement, and then by descending query position. With these three, the two
+// rules go around in a circle.
+TEST(RangesTest, OrderOfAnchorsForTheSameTargetIntervalIsConsistent) {
+    const Ranges fwd(0, 40, false, 100, 140, false);
+    const Ranges inv_before(0, 40, false, 0, 40, true);
+    const Ranges inv_after(0, 40, false, 200, 240, true);
+    const std::vector<Ranges> anchors { fwd, inv_before, inv_after };
+
+    // what std::sort needs of an order
+    for (const auto &a : anchors) {
+        EXPECT_FALSE(a < a) << a;
+
+        for (const auto &b : anchors) {
+            EXPECT_FALSE(a < b && b < a) << "[" << a << "] and [" << b << "]";
+
+            for (const auto &c : anchors) {
+                if (a < b && b < c) {
+                    EXPECT_TRUE(a < c) << "[" << a << "] < [" << b << "] < [" << c << "], but not ["
+                                       << a << "] < [" << c << "]";
+                }
+            }
+        }
+    }
+
+    // sorted anchors start with one that no other anchor is ordered before
+    size_t num_first = std::count_if(anchors.begin(), anchors.end(), [&](const auto &a) {
+        return std::none_of(anchors.begin(), anchors.end(), [&](const auto &b) { return b < a; });
+    });
+    EXPECT_LT(0u, num_first) << "every anchor has another one that is ordered before it";
 }
 
 // ------------------------------------------------------------ read_mummer --
