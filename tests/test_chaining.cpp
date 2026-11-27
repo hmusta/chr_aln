@@ -361,6 +361,81 @@ TEST(ChainingTest, ExtraInvSeedDoesNotLowerScore) {
         << "with the small seed: " << ::testing::PrintToString(chain_extra);
 }
 
+// A real inversion with four reverse-complement seeds, in which the target has a
+// palindrome. The palindrome also gives a short forward seed that ends where the
+// first seed of the inversion starts in the query, so a gap from it to that seed
+// looks cheap. A reverse-complement seed keeps one forward seed to open the
+// inversion after, picked before the forward seed that closes the inversion is
+// known. Here the short seed is picked, the inversion is worse when it is closed,
+// and its first seed is dropped. Any chain of the seeds without the short one is
+// also a chain of the seeds with it, so the score can't be lower.
+TEST(ChainingTest, ExtraForwardSeedDoesNotLowerScore) {
+    std::string target = "ACGATCACAAGGCTAGCCTGGTAAACTAGACATGTTGAACAAGTAACTTAGAGCGCTTCT"
+                         "ACGGAACCGCCGACTGGCGGGATGTTTCTCGGAGGAGAGAAACATCCCGCCAGTCGGCGG"
+                         "TTCCGTAATCTGTGGGATTCTGGCTGAGCCAGAATCCCACAGATTCCATCAGAGCGAGTG"
+                         "CTTTTTGCCCAACTTCTGATTTCCGAGTTTTAGTGCATATGGGAACTGGTTAGTGTGGAC"
+                         "CTTTGATACTCATCACACCCCAATGGGCCACTAGAATGTGTCGTGCGGTATAGCGCTCGT"
+                         "CACCGAACAGCTACGAGCTAATCATGCATTCGCAATGCCTGTGGAAATAGATTGGACGC";
+    std::string query = "ACGATCACAAGGCTAGCCTGGTAAACTAGACATGTTGAACAAGTAACTTAGAGCGCTTCA"
+                        "ACCTAGTGGCCCATTGGGGTGTGATGAGTATCAAAGGTCCACACTAACCAGTTCCCATAT"
+                        "GCACTAAAACTCAGAAATCAGAAGTTGGGCAAAAAGCACTCGCTCTGATGGAATCTGTGG"
+                        "GATTCTGGCTCAGCCAGAATCCCACCGATTACGGAACCGCCGACTGGCGGAATGTTTCTC"
+                        "TCCTCCGAGAAACATCCCGCCAGTCGGCGGTTCCAATGTGTCGTGCGGTATAGCGCTCAT"
+                        "CACCGAACAGCTACGAGCTAATCATGCATTCGCAATGCCTGTGGAAATAGATTGGACGC";
+    std::string query_rc = reverse_complement(query);
+    SeqIndex target_idx(target);
+    SeqIndex query_idx(query);
+    SeqIndex query_rc_idx(query_rc);
+
+    Ranges before(0, 59, false, 0, 59, false);
+    std::vector<Ranges> inversion {
+        Ranges(62, 105, false, 231, 274, true),
+        Ranges(106, 130, false, 206, 230, true),
+        Ranges(131, 203, false, 133, 205, true),
+        Ranges(204, 274, false, 62, 132, true),
+    };
+    std::vector<Ranges> after {
+        Ranges(274, 298, false, 274, 298, false),
+        Ranges(299, 359, false, 299, 359, false),
+    };
+
+    // from the palindrome at the start of the inversion
+    Ranges small(59, 80, false, 209, 230, false);
+
+    std::vector<Ranges> ranges { before };
+    std::vector<Ranges> ranges_extra { before, small };
+    for (const auto &part : { inversion, after }) {
+        for (const auto &range : part) {
+            ranges.push_back(range);
+            ranges_extra.push_back(range);
+        }
+    }
+
+    for (const auto &range : ranges_extra) {
+        ASSERT_TRUE(range.check_equal(target, query, query_rc)) << range;
+    }
+
+    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 16);
+    bool check_inversions = true;
+
+    std::vector<Ranges> expected = ranges;
+    auto [chain, chain_score]
+            = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, check_inversions);
+
+    // without the short seed, the whole inversion is chained
+    ASSERT_EQ(expected.size() + 2, chain.size()) << ::testing::PrintToString(chain);
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(expected[i], chain[i + 1]) << i;
+    }
+
+    auto [chain_extra, chain_score_extra]
+            = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges_extra, chain_score_model, check_inversions);
+
+    EXPECT_GE(chain_score_extra, chain_score)
+        << "without the short seed: " << ::testing::PrintToString(chain) << "\n"
+        << "with the short seed: " << ::testing::PrintToString(chain_extra);
+}
+
 // The chain only has the first of the two reverse-complement seeds of an inversion, so
 // reseeding the gap after it has to add the second one.
 TEST(ChainingTest, ReseedTwoSeedInv) {
