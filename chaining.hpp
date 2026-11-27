@@ -32,7 +32,7 @@ void print_chain(std::ostream &out,
                  std::string_view qheader,
                  std::string_view query,
                  const std::vector<Ranges> &chain,
-                 Score chain_score);
+                 ChainScore chain_score);
 
 enum LastOp : uint8_t { CLIPPED, INSERT, DELETE, MATCH, MISMATCH, INVERTED };
 static_assert(sizeof(LastOp) == 1);
@@ -55,7 +55,7 @@ struct ChainTableElem {
     static constexpr size_t npos = std::numeric_limits<size_t>::max() / 2;
     using It = typename std::vector<Ranges>::const_iterator;
 
-    ChainTableElem(Score cs, Score csi, It i,
+    ChainTableElem(ChainScore cs, ChainScore csi, It i,
                    size_t l = ChainTableElem::npos,
                    size_t li = ChainTableElem::npos,
                    size_t si = ChainTableElem::npos,
@@ -72,8 +72,8 @@ struct ChainTableElem {
         assert(last_inv == npos || last_op_inv == LastOp::MATCH || last_op_inv == LastOp::INVERTED);
     }
 
-    Score chain_score;
-    Score chain_score_inv;
+    ChainScore chain_score;
+    ChainScore chain_score_inv;
     It it;
     size_t last;
     size_t last_inv;
@@ -207,7 +207,7 @@ extract_gap_seqs_switch(std::string_view target,
                            overlap);
 }
 
-std::pair<std::vector<Ranges>, Score> chain_ranges(const SeqIndex &target_idx,
+std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_idx,
                                                    const SeqIndex &query_idx,
                                                    const SeqIndex &query_rc_idx,
                                                    std::string_view target,

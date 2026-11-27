@@ -33,9 +33,7 @@ TEST(ChainingTest, NoOverlapNoInv) {
                         shared_prefix.size() + target_middle.size(), query.size(), false,
                         0, 0);
 
-    SOffset max_gap = max_offset;
-    ScoreModel score_model(0.005, 0.007, 0.02, 26);
-    ChainScoreModel chain_score_model(score_model, 31, max_gap);
+    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 31);
 
     auto [chain, chain_score]
             = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model);
@@ -78,9 +76,7 @@ TEST(ChainingTest, NoOverlap) {
                         shared_prefix.size() + target_middle.size(), query.size(), false,
                         0, 0);
 
-    SOffset max_gap = max_offset;
-    ScoreModel score_model(0.005, 0.007, 0.02, 26);
-    ChainScoreModel chain_score_model(score_model, 31, max_gap);
+    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 31);
     bool check_inversions = true;
 
     auto [chain, chain_score]
@@ -127,9 +123,7 @@ TEST(ChainingTest, Overlap) {
                         shared_prefix.size() + target_middle.size() - 1, query.size(), false,
                         0, 0);
 
-    SOffset max_gap = max_offset;
-    ScoreModel score_model(0.005, 0.007, 0.02, 26);
-    ChainScoreModel chain_score_model(score_model, 31, max_gap);
+    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 31);
     bool check_inversions = true;
 
     auto [chain, chain_score]
@@ -154,9 +148,7 @@ TEST(ChainingTest, MismatchScoring) {
     std::string seq = "GCTAGCTAGTAGCGATCTTGTATATATAAAGCTAGTGACGCATACGTGACGTGAGGAGAGGGGAGCATTACG";
     SeqIndex idx(seq);
 
-    SOffset max_gap = max_offset;
-    ScoreModel score_model(0.005, 0.007, 0.02, 26);
-    ChainScoreModel chain_score_model(score_model, 31, max_gap);
+    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 31);
 
     ASSERT_EQ(idx.get_entropy(seq), idx.get_entropy());
 

@@ -278,7 +278,7 @@ void print_chain(std::ostream &out,
                  std::string_view qheader,
                  std::string_view query,
                  const std::vector<Ranges> &chain,
-                 Score chain_score) {
+                 long double chain_score) {
     out << "Chain score:\t" << chain_score << " with ";
     if (chain.empty()) {
         out << "0 anchors" << std::endl;
@@ -323,7 +323,7 @@ void print_chain(std::ostream &out,
     }
 }
 
-std::pair<std::vector<Ranges>, Score> chain_ranges(const SeqIndex &target_idx,
+std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_idx,
                                                    const SeqIndex &query_idx,
                                                    const SeqIndex &query_rc_idx,
                                                    std::string_view target,
@@ -348,18 +348,18 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(const SeqIndex &target_idx,
     ranges.emplace_back(0, 0, false, 0, 0, false);
     ranges.emplace_back(target.size(), target.size(), false, query.size(), query.size(), false);
 
-    auto get_overlap_score = [&target,&chain_score_model,&target_idx](const Ranges &seed, SOffset overlap, SOffset rend) -> Score {
+    auto get_overlap_score = [&target,&chain_score_model,&target_idx](const Ranges &seed, SOffset overlap, SOffset rend) -> ChainScore {
         std::ignore = seed;
         assert(rend == seed.rend);
         assert(overlap <= static_cast<SOffset>(seed.size()));
 
         std::string_view target_w(target.data() + rend - overlap, target.data() + rend);
-        return std::round(chain_score_model.get_match_score_logodds(target_idx, target_w));
+        return chain_score_model.get_match_score_logodds(target_idx, target_w);
     };
 
     auto get_gap_score = [&chain_score_model,&target,&query](SOffset rend_a, SOffset rend_b, SOffset qend_a,
                                               SOffset qend_b,
-                                              SOffset overlap) -> Score {
+                                              SOffset overlap) -> ChainScore {
         rend_b -= overlap;
         qend_b -= overlap;
         assert(rend_a <= rend_b);
@@ -373,12 +373,12 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(const SeqIndex &target_idx,
         SOffset qdist = qend_b - qend_a;
 
         Offset gap_edits = std::abs(dist - qdist);
-        return std::round(chain_score_model.get_gap_score(gap_edits));
+        return chain_score_model.get_gap_score(gap_edits);
     };
 
     auto get_mismatch_score
             = [&chain_score_model,&target_idx,&query_idx,&target,&query](SOffset rend_a, SOffset rbegin_b, SOffset rend_b, SOffset qend_a,
-                                   SOffset qend_b, SOffset overlap) -> Score {
+                                   SOffset qend_b, SOffset overlap) -> ChainScore {
         SOffset seed_size = rend_b - rbegin_b;
         assert(seed_size >= overlap);
 
@@ -404,18 +404,18 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(const SeqIndex &target_idx,
             assert(rend_a + min_dist == rbegin_b);
             assert(target.data() + rend_a + min_dist <= target.data() + target.size());
             std::string_view target_w(target.data() + rend_a, min_dist);
-            return std::round(chain_score_model.get_mismatch_score_logodds(target_idx, target_w));
+            return chain_score_model.get_mismatch_score_logodds(target_idx, target_w);
         } else {
             assert(query.data() + qend_a + min_dist <= query.data() + query.size());
             std::string_view query_w(query.data() + qend_a, min_dist);
-            return std::round(chain_score_model.get_mismatch_score_logodds(query_idx, query_w));
+            return chain_score_model.get_mismatch_score_logodds(query_idx, query_w);
         }
     };
 
-    auto get_inv_score = [&chain_score_model]<bool open>(SOffset qend_a, SOffset qend_b) -> Score {
+    auto get_inv_score = [&chain_score_model]<bool open>(SOffset qend_a, SOffset qend_b) -> ChainScore {
         assert(qend_a <= qend_b);
         SOffset inv_len = qend_b - qend_a;
-        Score inv_score = inv_len * chain_score_model.inv_ext_s;
+        ChainScore inv_score = inv_len * chain_score_model.inv_ext_s;
 
         if constexpr (open) {
             inv_score += chain_score_model.inv_open_s;
@@ -429,7 +429,7 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(const SeqIndex &target_idx,
     dp_table.reserve(ranges.size());
 
     for (auto it = ranges.begin(); it != ranges.end(); ++it) {
-        Score chain_score = (it->rend == 0) ? 0 : ScoreModel::ninf_s;
+        ChainScore chain_score = (it->rend == 0) ? 0 : ScoreModel::ninf_s;
         dp_table.emplace_back(chain_score,
                               !it->qorientation ? ScoreModel::ninf_s : chain_score, // inverse chain score
                               it);
@@ -481,18 +481,18 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(const SeqIndex &target_idx,
             assert(overlap >= 0);
             assert(mum_length_b == 0 || overlap > 0);
 
-            Score gap_score = get_gap_score(rend_a, rend_b, qend_a, qend_b, overlap)
+            ChainScore gap_score = get_gap_score(rend_a, rend_b, qend_a, qend_b, overlap)
                                     + get_mismatch_score(rend_a, rbegin_b, rend_b, qend_a, qend_b, overlap);
 
-            Score overlap_score_adj = get_overlap_score(*it_b, overlap, rend_b);
+            ChainScore overlap_score_adj = get_overlap_score(*it_b, overlap, rend_b);
 
-            Score base_chain_score = chain_score_a;
+            ChainScore base_chain_score = chain_score_a;
             if (qorientation_b) {
                 assert(chain_inversions);
                 base_chain_score += get_inv_score.operator()<true>(qbegin_b, qend_b);
             }
 
-            Score chain_score = base_chain_score + overlap_score_adj + gap_score;
+            ChainScore chain_score = base_chain_score + overlap_score_adj + gap_score;
             if (chain_score > chain_score_b) {
                 chain_score_b = chain_score;
                 last_b = i;
@@ -626,12 +626,12 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(const SeqIndex &target_idx,
             assert(overlap >= 0);
             assert(mum_length_b == 0 || overlap > 0);
 
-            Score gap_score = get_gap_score(rend_a, rend_b, qbegin_b, qbegin_a, overlap)
+            ChainScore gap_score = get_gap_score(rend_a, rend_b, qbegin_b, qbegin_a, overlap)
                                     + get_mismatch_score(rend_a, rbegin_b, rend_b, qbegin_b, qbegin_a, overlap);
 
-            Score overlap_score_adj = get_overlap_score(*it_b, overlap, rend_b);
+            ChainScore overlap_score_adj = get_overlap_score(*it_b, overlap, rend_b);
 
-            Score chain_score = chain_score_inv_a
+            ChainScore chain_score = chain_score_inv_a
                     + gap_score
                     + get_inv_score.operator()<false>(qbegin_b, qbegin_a)
                     + overlap_score_adj;
@@ -639,11 +639,11 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(const SeqIndex &target_idx,
             SOffset t_end = t_begin + target_w_1.size() + eml_1;
             SOffset q_end = q_begin + query_w_1.size() + eml_1;
 
-            Score close_gap_score =
+            ChainScore close_gap_score =
                 get_gap_score(t_begin, t_end, q_begin, q_end, eml_1)
                     + get_mismatch_score(t_begin, t_end - eml_1, t_end, q_begin, q_end, eml_1);
 
-            Score close_overlap_score_adj = get_overlap_score(ranges[i_start], eml_1, t_end);
+            ChainScore close_overlap_score_adj = get_overlap_score(ranges[i_start], eml_1, t_end);
 
             if (chain_score + close_overlap_score_adj + close_gap_score > chain_score_b) {
                 chain_score_b = chain_score + close_overlap_score_adj + close_gap_score;
@@ -792,8 +792,8 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(const SeqIndex &target_idx,
             assert(close_overlap >= 0);
             assert(mum_length_b == 0 || close_overlap > 0);
 
-            Score overlap_score_adj = get_overlap_score(ranges[i_start], overlap, ranges[i_start].rend);
-            Score close_overlap_score_adj = get_overlap_score(ranges[i_next], close_overlap, ranges[i_next].rend);
+            ChainScore overlap_score_adj = get_overlap_score(ranges[i_start], overlap, ranges[i_start].rend);
+            ChainScore close_overlap_score_adj = get_overlap_score(ranges[i_next], close_overlap, ranges[i_next].rend);
 
             SOffset t_end_open = t_begin_open + target_w_1.size() + overlap;
             SOffset q_end_open_1 = q_begin_open + query_w_1.size() + overlap;
@@ -801,9 +801,9 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(const SeqIndex &target_idx,
             SOffset t_end_close = t_begin_close + target_w_2.size() + close_overlap;
             SOffset q_end_close_2 = q_begin_close + query_rc_w_2.size() + close_overlap;
 
-            Score open_gap_score_fw = get_gap_score(t_begin_open, t_end_open, q_begin_open, q_end_open_1, overlap)
+            ChainScore open_gap_score_fw = get_gap_score(t_begin_open, t_end_open, q_begin_open, q_end_open_1, overlap)
                     + get_mismatch_score(t_begin_open, t_end_open - overlap, t_end_open, q_begin_open, q_end_open_1, overlap);
-            Score close_gap_score_fw = get_gap_score(t_begin_close, t_end_close, q_begin_close, q_end_close_2, close_overlap)
+            ChainScore close_gap_score_fw = get_gap_score(t_begin_close, t_end_close, q_begin_close, q_end_close_2, close_overlap)
                     + get_mismatch_score(t_begin_close, t_end_close - close_overlap, t_end_close, q_begin_close, q_end_close_2, close_overlap);
 
             // SOffset q_begin_open_2 = q_begin_open;
@@ -811,7 +811,7 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(const SeqIndex &target_idx,
             SOffset q_begin_open_2 = query.size() - (query_rc_w_1.data() + query_rc_w_1.size() - query_rc.data());
             // assert(q_begin_open_2 == q_begin_open);
             SOffset q_end_open_2 = query.size() - (query_rc_w_1.data() - overlap - query_rc.data());
-            Score open_gap_score_bw = get_gap_score(t_begin_open, t_end_open, q_begin_open_2, q_end_open_2, overlap)
+            ChainScore open_gap_score_bw = get_gap_score(t_begin_open, t_end_open, q_begin_open_2, q_end_open_2, overlap)
                     + get_mismatch_score(t_begin_open, t_end_open - overlap, t_end_open, q_begin_open_2, q_end_open_2, overlap);
 
             // SOffset q_begin_close_1 = q_begin_close;
@@ -819,13 +819,13 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(const SeqIndex &target_idx,
             SOffset q_begin_close_1 = query.size() - (query_w_2.data() + query_w_2.size() - query_rc.data());
             SOffset q_end_close_1 = query.size() - (query_w_2.data() - query_rc.data()) + close_overlap;
             // assert(q_end_close_1 == q_end_close_2);
-            Score close_gap_score_bw = get_gap_score(t_begin_close, t_end_close, q_begin_close_1, q_end_close_1, close_overlap)
+            ChainScore close_gap_score_bw = get_gap_score(t_begin_close, t_end_close, q_begin_close_1, q_end_close_1, close_overlap)
                     + get_mismatch_score(t_begin_close, t_end_close - close_overlap, t_end_close, q_begin_close_1, q_end_close_1, close_overlap);
 
-            Score close_gap_score = std::max(open_gap_score_fw + close_gap_score_fw,
+            ChainScore close_gap_score = std::max(open_gap_score_fw + close_gap_score_fw,
                                              open_gap_score_bw + close_gap_score_bw);
 
-            Score chain_score = chain_score_inv_a
+            ChainScore chain_score = chain_score_inv_a
                                     + close_gap_score
                                     + overlap_score_adj + close_overlap_score_adj;
 
@@ -858,7 +858,7 @@ std::pair<std::vector<Ranges>, Score> chain_ranges(const SeqIndex &target_idx,
 
     // backtrack
     size_t i = dp_table.size() - 1;
-    Score best_score = dp_table[i].chain_score;
+    ChainScore best_score = dp_table[i].chain_score;
 
     std::vector<Ranges> ret_val;
     assert(best_score >= ScoreModel::ninf_s);

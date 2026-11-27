@@ -11,6 +11,8 @@
 #include "helpers_seq_enc.h"
 #include "helpers_seq_index.h"
 
+using ChainScore = long double;
+
 struct ChainScoreModel {
     ChainScoreModel(size_t min_seed_len,
                     size_t gap_switch,
@@ -45,41 +47,39 @@ struct ChainScoreModel {
 
     long double get_match_score_logodds(const SeqIndex &idx, std::string_view seq) const;
 
-    Score get_gap_score(Offset gap_edits) const {
-        Score gap_score = gap_edits > 0
-            ? -std::ceil(get_gap_cost(gap_edits))
-            : 0;
+    ChainScore get_gap_score(Offset gap_edits) const {
+        ChainScore gap_score = gap_edits > 0 ? -get_gap_cost(gap_edits) : 0;
         assert(gap_score <= 0);
         assert(gap_edits == 0 || gap_score < 0);
         return gap_score;
     }
 
-    double get_gap_cost(double gap_edits) const {
+    long double get_gap_cost(double gap_edits) const {
         assert(gap_edits >= 1.0);
         return open + c1 * gap_edits + std::log2(gap_edits) * h;
     }
 
-    Score compute_inv_open_s(size_t gap_switch) const {
+    ChainScore compute_inv_open_s(size_t gap_switch) const {
         // if gap_switch == max_offset, then our scoring model has linear gap cost,
         // so use the beginning of the curve to estimate the slope
         // otherwise, estimate the slope from the long-gap part of the function
         size_t base_bp = gap_switch < max_offset ? gap_switch : 1;
 
         // slope = get_gap_cost'(base_bp)
-        double inv_slope = c1 + h * std::numbers::ln2_v<double> / base_bp;
+        long double inv_slope = c1 + h * std::numbers::ln2_v<double> / base_bp;
 
         // get y-intercept
-        double inv_open = get_gap_cost(base_bp) - inv_slope * base_bp;
+        long double inv_open = get_gap_cost(base_bp) - inv_slope * base_bp;
 
-        return -std::ceil(inv_open) * 2;
+        return inv_open * -2;
     }
 
     long double get_sub_rate_est() const {
         return (est_mismatches.back() + 1) / est_mismatches.size();
     }
 
-    Score match_s;
-    Score mismatch_s;
+    ChainScore match_s;
+    ChainScore mismatch_s;
     double e;
     double c1;
     double f;
@@ -93,8 +93,8 @@ struct ChainScoreModel {
     long double lxstar = 0.0;
     SOffset max_gap;
 
-    Score inv_ext_s;
-    Score inv_open_s;
+    ChainScore inv_ext_s;
+    ChainScore inv_open_s;
 
     size_t min_len;
     std::vector<double> est_mismatches;
