@@ -166,10 +166,13 @@ struct Ranges {
 };
 
 inline bool operator<(const Ranges &a, const Ranges &b) {
-    bool in_inv = a.qorientation && b.qorientation;
+    // anchors for the same target interval: the forward ones first, by ascending query
+    // position, then the reverse-complement ones, by descending query position
+    if (std::tie(a.rend, a.rbegin, a.qorientation) != std::tie(b.rend, b.rbegin, b.qorientation))
+        return std::tie(a.rend, a.rbegin, a.qorientation) < std::tie(b.rend, b.rbegin, b.qorientation);
 
-    return std::tie(a.rend, a.rbegin, !in_inv ? a.qend : b.qbegin, !in_inv ? a.qbegin : b.qend)
-         < std::tie(b.rend, b.rbegin, !in_inv ? b.qend : a.qbegin, !in_inv ? b.qbegin : a.qend);
+    return !a.qorientation ? std::tie(a.qend, a.qbegin) < std::tie(b.qend, b.qbegin)
+                           : std::tie(b.qbegin, b.qend) < std::tie(a.qbegin, a.qend);
 }
 
 inline bool operator==(const Ranges &a, const Ranges &b) {
