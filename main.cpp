@@ -790,51 +790,18 @@ int main(int argc, char** argv) {
             SOffset full_inv_len = 0;
             SOffset full_inv_len_r = 0;
 
-            if (query_w_1.empty() && query_rc_w_1.empty() && target_w_1.empty() && target_w_2.empty()) {
-                full_inv_len = query_rc_w_2.begin() - query_w_1.end();
-                full_inv_len_r = target_w_2.begin() - target_w_1.end();
-                assert(full_inv_len > 0);
-                assert(full_inv_len_r > 0);
-            } else if (query_w_1.empty() && query_rc_w_1.empty()) {
-                r_consumed_1 = target_w_1.size();
-                score_1 = score_model.get_gap_score(r_consumed_1);
-                cigar_1 = Cigar(TARGET_CONSUME_OP, r_consumed_1);
+            auto aligner = make_aligner(score_model, main_model);
 
-                r_consumed_2 = target_w_2.size();
-                score_2 = score_model.get_gap_score(r_consumed_2);
-                cigar_2 = Cigar(TARGET_CONSUME_OP, r_consumed_2);
-
-                full_inv_len = query_rc_w_2.begin() - query_w_1.end();
-                full_inv_len_r = target_w_2.begin() - target_w_1.end();
-                assert(full_inv_len > 0);
-                assert(full_inv_len_r > 0);
-            } else if (target_w_1.empty() && target_w_2.empty()) {
-                q_consumed_1 = query_w_1.size();
-                score_1 = score_model.get_gap_score(q_consumed_1);
-                cigar_1 = Cigar(QUERY_CONSUME_OP, q_consumed_1);
-
-                q_consumed_2 = query_rc_w_2.size();
-                score_2 = score_model.get_gap_score(q_consumed_2);
-                cigar_2 = Cigar(QUERY_CONSUME_OP, q_consumed_2);
-
-                full_inv_len = query_rc_w_2.begin() - query_w_1.end();
-                full_inv_len_r = target_w_2.begin() - target_w_1.end();
-                assert(full_inv_len > 0);
-                assert(full_inv_len_r > 0);
-            } else {
-                auto aligner = make_aligner(score_model, main_model);
-
-                std::tie(score_1, cigar_1, r_consumed_1, q_consumed_1, inv_length_1, inv_length_r_1,
-                        score_2, cigar_2, r_consumed_2, q_consumed_2, inv_length_2, inv_length_r_2,
-                        full_inv_len, full_inv_len_r)
-                    = run_alignment(*aligner, score_model,
-                                    query, query_rc, target,
-                                    query_w_1, query_rc_w_1, target_w_1,
-                                    query_w_2, query_rc_w_2, target_w_2,
-                                    heuristics_length_cutoff,
-                                    use_heuristics ? min_wavefront_length : max_diag_width,
-                                    use_heuristics ? max_dist : max_offset);
-            }
+            std::tie(score_1, cigar_1, r_consumed_1, q_consumed_1, inv_length_1, inv_length_r_1,
+                    score_2, cigar_2, r_consumed_2, q_consumed_2, inv_length_2, inv_length_r_2,
+                    full_inv_len, full_inv_len_r)
+                = run_alignment(*aligner, score_model,
+                                query, query_rc, target,
+                                query_w_1, query_rc_w_1, target_w_1,
+                                query_w_2, query_rc_w_2, target_w_2,
+                                heuristics_length_cutoff,
+                                use_heuristics ? min_wavefront_length : max_diag_width,
+                                use_heuristics ? max_dist : max_offset);
 
             if (eml_1) {
                 r_consumed_1 += eml_1;

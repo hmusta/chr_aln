@@ -170,11 +170,18 @@ inline TwoPieceAffine fit_two_piece_affine(double M,
     const double e1_real = tangent_ext(m1);
     const double e2_real = tangent_ext(m2);
     const double x_real = M - X;
+    if (!(e2_real > 0.0))
+        throw std::invalid_argument("fit_two_piece_affine: need a positive gap extension "
+                                    "penalty, i.e. -E2 + (h + M) / 2 > 0");
+
     const double sigma0 = static_cast<double>(e2) / e2_real;
 
     // Model implied by the penalties at scale sigma: mismatch rate lambda, indel
-    // probability w and half the match log-odds half_a (in bits). w and half_a depend
-    // on each other, so iterate. Returns false if the length distribution does not sum.
+    // probability w and half the match log-odds half_a (in bits). A gap of length k has
+    // probability 2^(-min(o1 + e1 * k, o2 + e2 * k) / sigma + half_a * k), and these must
+    // sum to w, while w in turn fixes half_a = (h + log2((1 - w) * (1 - lambda))) / 2.
+    // In terms of t = e2 / sigma - half_a > 0, the gap mass falls and w rises with t, so
+    // there is exactly one consistent solution.
     struct Implied {
         double lambda;
         double w;
@@ -184,26 +191,61 @@ inline TwoPieceAffine fit_two_piece_affine(double M,
     const auto implied = [&](int x, int o1, int e1, int o2, double sigma, Implied& out) {
         out.kappa = e1 == e2 ? 0 : std::min(K, static_cast<size_t>((o2 - o1) / (e1 - e2)));
         out.lambda = 3.0 / (3.0 + std::exp2(x / sigma));
-        out.w = p_indel;
         const double kd = static_cast<double>(out.kappa);
-        for (int it = 0; it < 6; ++it) {
-            out.half_a = (h + std::log2((1.0 - out.w) * (1.0 - out.lambda))) / 2.0;
-            const double l1 = out.half_a - e1 / sigma;
-            const double l2 = out.half_a - e2 / sigma;
-            if (!(l2 < 0.0))
-                return false;
+        const double a1 = std::exp2(-o1 / sigma);
+        const double a2 = std::exp2(-o2 / sigma);
+        const double log_rest = h + std::log2(1.0 - out.lambda);
 
-            const double r1 = std::exp2(l1);
-            const double r2 = std::exp2(l2);
+        // total gap probability if every gap base carries half_a
+        const auto gap_mass = [&](double half_a) {
+            const double r2 = std::exp2(half_a - e2 / sigma);
+            if (!(r2 < 1.0))
+                return inf;
+
+            const double r1 = std::exp2(half_a - e1 / sigma);
             const double w1 = out.kappa == 0
                     ? 0.0
-                    : std::exp2(-o1 / sigma) * r1 * (1.0 - std::pow(r1, kd)) / (1.0 - r1);
-            const double w2 = std::exp2(-o2 / sigma) * std::pow(r2, kd + 1.0) / (1.0 - r2);
-            out.w = w1 + w2;
-            if (!(out.w < 1.0))
-                return false;
+                    : a1 * r1 * (1.0 - std::pow(r1, kd)) / (1.0 - r1);
+            return w1 + a2 * std::pow(r2, kd + 1.0) / (1.0 - r2);
+        };
+
+        // Fixed-point iteration converges quickly unless the long-gap ratio is close to 1.
+        double w = p_indel;
+        for (int it = 0; it < 8; ++it) {
+            const double half_a = (log_rest + std::log2(1.0 - w)) / 2.0;
+            const double next = gap_mass(half_a);
+            if (!(next < 1.0))
+                break;
+
+            if (std::abs(next - w) <= 1e-13 * w) {
+                out.w = w;
+                out.half_a = half_a;
+                return true;
+            }
+            w = next;
         }
-        return true;
+
+        // Otherwise bisect on t. w(t) = 1 - 2^(2 * (e2 / sigma - t) - log_rest) must be
+        // non-negative, which bounds t from below.
+        const auto w_of = [&](double t) {
+            return 1.0 - std::exp2(2.0 * (e2 / sigma - t) - log_rest);
+        };
+        double t_lo = std::max(0.0, e2 / sigma - log_rest / 2.0);
+        double t_hi = t_lo + 1.0;
+        for (int it = 0; it < 64 && gap_mass(e2 / sigma - t_hi) > w_of(t_hi); ++it) {
+            t_hi = t_lo + 2.0 * (t_hi - t_lo);
+        }
+        for (int it = 0; it < 100 && t_hi - t_lo > 1e-11 * t_hi; ++it) {
+            const double t = 0.5 * (t_lo + t_hi);
+            if (gap_mass(e2 / sigma - t) > w_of(t)) {
+                t_lo = t;
+            } else {
+                t_hi = t;
+            }
+        }
+        out.half_a = e2 / sigma - t_hi;
+        out.w = w_of(t_hi);
+        return out.w > 0.0 && out.w < 1.0;
     };
 
     // KL divergence from the true model to the implied one
@@ -219,84 +261,122 @@ inline TwoPieceAffine fit_two_piece_affine(double M,
                 + neg_h + weighted_cost / sigma - q.half_a * s1[K];
     };
 
-    // best scale for fixed integer penalties: coarse grid, then golden-section search
-    const auto best_scale = [&](int x, int o1, int e1, int o2) {
-        const int grid = 32;
+    // Best scale for fixed integer penalties: coarse grid, then golden-section search.
+    // The divergence is close to convex in sigma, so between the neighbours of the best
+    // grid point it cannot fall below that point by more than the larger rise to a
+    // neighbour. If even twice that cannot beat `bound`, the refinement is skipped.
+    const auto best_scale = [&](int x, int o1, int e1, int o2, double bound) {
+        constexpr int grid = 16;
         const double lo = 0.9 * sigma0;
         const double step = 0.2 * sigma0 / grid;
+        double d_grid[grid + 1];
         double best_d = inf;
         int best_i = -1;
         for (int i = 0; i <= grid; ++i) {
-            const double d = divergence(x, o1, e1, o2, lo + step * i);
-            if (d < best_d) {
-                best_d = d;
+            d_grid[i] = divergence(x, o1, e1, o2, lo + step * i);
+            if (d_grid[i] < best_d) {
+                best_d = d_grid[i];
                 best_i = i;
             }
         }
         if (best_i < 0)
             return std::make_pair(inf, sigma0);
 
+        if (best_i > 0 && best_i < grid) {
+            const double rise = std::max(d_grid[best_i - 1], d_grid[best_i + 1]) - best_d;
+            if (best_d - 2.0 * rise >= bound)
+                return std::make_pair(best_d, lo + step * best_i);
+        }
+
         const double ratio = 0.5 * (std::sqrt(5.0) - 1.0);
         double a = lo + step * std::max(best_i - 1, 0);
         double b = lo + step * std::min(best_i + 1, grid);
-        for (int it = 0; it < 60; ++it) {
-            const double p = b - ratio * (b - a);
-            const double q = a + ratio * (b - a);
-            if (divergence(x, o1, e1, o2, p) < divergence(x, o1, e1, o2, q)) {
+        double p = b - ratio * (b - a);
+        double q = a + ratio * (b - a);
+        double d_p = divergence(x, o1, e1, o2, p);
+        double d_q = divergence(x, o1, e1, o2, q);
+        for (int it = 0; it < 32; ++it) {
+            if (d_p < d_q) {
                 b = q;
+                q = p;
+                d_q = d_p;
+                p = b - ratio * (b - a);
+                d_p = divergence(x, o1, e1, o2, p);
             } else {
                 a = p;
+                p = q;
+                d_p = d_q;
+                q = a + ratio * (b - a);
+                d_q = divergence(x, o1, e1, o2, q);
             }
         }
-        const double sigma = 0.5 * (a + b);
-        const double d = divergence(x, o1, e1, o2, sigma);
-        return d < best_d ? std::make_pair(d, sigma)
+        const double d = std::min(d_p, d_q);
+        return d < best_d ? std::make_pair(d, d_p < d_q ? p : q)
                           : std::make_pair(best_d, lo + step * best_i);
     };
 
     // With integer scores, x and the opening penalties must be even and e1 must have the
     // parity of e2, so those loops advance in steps of two from an even start.
     const int stride = integer_scores ? 2 : 1;
-    const auto round_up_even = [](int v) { return v + (v & 1); };
-
+    const int x_min = integer_scores ? 2 : 1;
+    const auto round_up = [&](int v) { return integer_scores ? v + (v & 1) : v; };
     const int x_mid = static_cast<int>(std::lround(sigma0 * x_real));
-    const int x_lo = integer_scores ? round_up_even(std::max(2, x_mid - 2))
-                                    : std::max(1, x_mid - 1);
-    const int x_hi = integer_scores ? x_mid + 2 : x_mid + 1;
-    const int o_floor = std::max(0, static_cast<int>(std::floor(sigma0 * o1_real)) - 4);
-    const int o_lo = integer_scores ? round_up_even(o_floor) : o_floor;
-    const int o_hi = static_cast<int>(std::ceil(sigma0 * o2_real)) + 4;
-    const int e1_hi = !allow_two_piece
-            ? e2
-            : e2 + std::max(2, static_cast<int>(std::ceil(sigma0 * (e1_real - e2_real))) + 1);
+    const int e1_span
+            = std::max(2, static_cast<int>(std::ceil(sigma0 * (e1_real - e2_real))) + 1);
 
+    // Search a window around the real-valued solution and widen it for as long as the
+    // optimum lies on its edge.
     TwoPieceAffine best;
-    for (int e1 = e2; e1 <= e1_hi; e1 += stride) {
-        for (int x = x_lo; x <= x_hi; x += stride) {
-            for (int o1 = o_lo; o1 <= o_hi; o1 += stride) {
-                // one piece: o2 == o1; two pieces: the crossover must be at k >= 1
-                const int o2_lo = e1 == e2 ? o1 : o1 + (e1 - e2);
-                const int o2_hi = e1 == e2 ? o1 : o_hi;
-                for (int o2 = o2_lo; o2 <= o2_hi; o2 += stride) {
-                    // A common factor means the same model exists at a smaller scale.
-                    // With integer scores that smaller model may not be representable.
-                    if (!integer_scores
-                            && std::gcd(std::gcd(std::gcd(x, o1), std::gcd(e1, o2)), e2) > 1)
-                        continue;
+    for (int widen = 1; widen <= 8; widen *= 2) {
+        const int margin = 4 * widen;
+        const int x_lo = round_up(std::max(x_min, x_mid - (integer_scores ? 4 : 1) * widen));
+        const int x_hi = x_mid + (integer_scores ? 4 : 1) * widen;
+        const int e1_hi = allow_two_piece ? e2 + e1_span * stride * widen : e2;
+        // Rounding e1 up lowers the best o1 by about the mean short-gap length per unit,
+        // so the lower end of the opening range has to allow for the largest e1 tried.
+        const double o1_shift = std::max(0.0, e1_hi - sigma0 * e1_real) * m1;
+        const int o_lo = round_up(std::max(
+                0, static_cast<int>(std::floor(sigma0 * o1_real - o1_shift)) - margin));
+        const int o_hi = static_cast<int>(std::ceil(sigma0 * o2_real)) + margin;
 
-                    const auto [d, sigma] = best_scale(x, o1, e1, o2);
-                    if (d < best.kl) {
-                        best.x = x;
-                        best.o1 = o1;
-                        best.e1 = e1;
-                        best.o2 = o2;
-                        best.e2 = e2;
-                        best.scale = sigma;
-                        best.kl = d;
+        best = TwoPieceAffine();
+        for (int e1 = e2; e1 <= e1_hi; e1 += stride) {
+            for (int x = x_lo; x <= x_hi; x += stride) {
+                for (int o1 = o_lo; o1 <= o_hi; o1 += stride) {
+                    // one piece: o2 == o1; two pieces: the crossover must be at k >= 1
+                    const int o2_lo = e1 == e2 ? o1 : o1 + (e1 - e2);
+                    const int o2_hi = e1 == e2 ? o1 : o_hi;
+                    for (int o2 = o2_lo; o2 <= o2_hi; o2 += stride) {
+                        // A common factor means the same model exists at a smaller scale.
+                        // With integer scores that smaller model may not be representable.
+                        if (!integer_scores
+                                && std::gcd(std::gcd(std::gcd(x, o1), std::gcd(e1, o2)), e2)
+                                        > 1)
+                            continue;
+
+                        const auto [d, sigma] = best_scale(x, o1, e1, o2, best.kl);
+                        if (d < best.kl) {
+                            best.x = x;
+                            best.o1 = o1;
+                            best.e1 = e1;
+                            best.o2 = o2;
+                            best.e2 = e2;
+                            best.scale = sigma;
+                            best.kl = d;
+                        }
                     }
                 }
             }
         }
+
+        if (!std::isfinite(best.kl))
+            continue;
+
+        const bool on_edge = (best.x == x_lo && x_lo > x_min) || best.x + stride > x_hi
+                || (best.o1 == o_lo && o_lo > 0) || best.o2 + stride > o_hi
+                || (allow_two_piece && best.e1 + stride > e1_hi);
+        if (!on_edge)
+            break;
     }
 
     if (!std::isfinite(best.kl))
