@@ -285,6 +285,82 @@ TEST(ChainingTest, NoShortInvBetweenOverlappingForwardSeeds) {
     EXPECT_EQ(4u, chain.size());
 }
 
+// A reverse-complement seed can either open an inversion or extend the one that an
+// earlier reverse-complement seed opened, and which of the two scores higher is only
+// known once the inversion is closed by the forward seed after it.
+//
+// Here the target has 100 bp before the inversion that the query has after it. If
+// the big seed opens the inversion, that stretch counts as part of it. A small seed
+// from the same stretch lies 10 bp off the diagonal of the big one, so extending
+// from it costs a gap instead, which is worse. Any chain of the seeds without the
+// small one is also a chain of the seeds with it, so the score can't be lower.
+TEST(ChainingTest, ExtraInvSeedDoesNotLowerScore) {
+    std::string shared_prefix = "TTTAGGATTGCAGATGATTTTGCTTTTAGTTATATTTTCCACACACTGTCCAGAATTACC";
+    std::string inverted = "AGATGTTATACACAAAATGTCGAGCAGACTTCACTTGAGAAAACATTCTTTCTCAGGATTGCTGTGACGTGTAGGAGTATGAGCATAGCAGCATAGATGTTATACACAAAATGTCGAGCAGACTTCACTTGAGAAAACATTCTTTCTCAGGATTGCTGTGACGTGTAGGAGTATGAGCATAGCAGCAT";
+    std::string shared_suffix = "CCAGTCACAACCTGCAATTGTGCGGCAAAGTGCAGCAAAGTATTTCCTAAATCTGCAAAC";
+
+    // only in the target, before the inversion
+    std::string target_gap = "AACTCCTGACCTCAGGTGATCCACCTGCCTCAGCCTCCCAAAGTGCTCAGATTACAGGCA"
+                             "TGAGCCACCGTGCCTGGCCTCCCATTATTTAACTCAAAAT";
+
+    // only in the query, after the inversion, apart from the small seed
+    const SOffset small_size = 40;
+    const SOffset small_target_offset = 30;
+    const SOffset small_query_offset = 20;
+    std::string small_seq = target_gap.substr(small_target_offset, small_size);
+    std::string query_gap = "TTGAGATGGAGTTTCGTTCT"
+                            + reverse_complement(small_seq)
+                            + "CCAGGCTGGAGTGCAATGGCTCGATCTCGACTCACCGCAA";
+    ASSERT_EQ(target_gap.size(), query_gap.size());
+
+    std::string target = shared_prefix + target_gap + inverted + shared_suffix;
+    std::string query = shared_prefix + reverse_complement(inverted) + query_gap + shared_suffix;
+    std::string query_rc = reverse_complement(query);
+    SeqIndex target_idx(target);
+    SeqIndex query_idx(query);
+    SeqIndex query_rc_idx(query_rc);
+
+    const SOffset gap_begin = shared_prefix.size();
+    const SOffset inv_size = inverted.size();
+    const SOffset suffix_begin = gap_begin + target_gap.size() + inv_size;
+
+    Ranges prefix(0, gap_begin, false,
+                  0, gap_begin, false);
+    Ranges small(gap_begin + small_target_offset, gap_begin + small_target_offset + small_size, false,
+                 gap_begin + inv_size + small_query_offset, gap_begin + inv_size + small_query_offset + small_size, true);
+    Ranges big(gap_begin + target_gap.size(), suffix_begin, false,
+               gap_begin, gap_begin + inv_size, true);
+    Ranges suffix(suffix_begin, target.size(), false,
+                  suffix_begin, query.size(), false);
+
+    for (const auto &range : { prefix, small, big, suffix }) {
+        ASSERT_TRUE(range.check_equal(target, query, query_rc)) << range;
+    }
+
+    // the two reverse-complement seeds are not on the same diagonal
+    ASSERT_EQ(10, (big.rbegin + big.qend) - (small.rbegin + small.qend));
+
+    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 31);
+    bool check_inversions = true;
+
+    std::vector<Ranges> ranges { prefix, big, suffix };
+    auto [chain, chain_score]
+            = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, check_inversions);
+
+    ASSERT_EQ(5u, chain.size()) << ::testing::PrintToString(chain);
+    EXPECT_EQ(prefix, chain[1]);
+    EXPECT_EQ(big, chain[2]);
+    EXPECT_EQ(suffix, chain[3]);
+
+    std::vector<Ranges> ranges_extra { prefix, small, big, suffix };
+    auto [chain_extra, chain_score_extra]
+            = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges_extra, chain_score_model, check_inversions);
+
+    EXPECT_GE(chain_score_extra, chain_score)
+        << "without the small seed: " << ::testing::PrintToString(chain) << "\n"
+        << "with the small seed: " << ::testing::PrintToString(chain_extra);
+}
+
 // The chain only has the first of the two reverse-complement seeds of an inversion, so
 // reseeding the gap after it has to add the second one.
 TEST(ChainingTest, ReseedTwoSeedInv) {

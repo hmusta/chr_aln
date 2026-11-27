@@ -433,6 +433,7 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         ChainScore chain_score = (it->rend == 0) ? 0 : ScoreModel::ninf_s;
         dp_table.emplace_back(chain_score,
                               !it->qorientation ? ScoreModel::ninf_s : chain_score, // inverse chain score
+                              ScoreModel::ninf_s, // inverse chain score after an extension
                               it);
     }
     assert(dp_table.size() == ranges.size());
@@ -441,8 +442,8 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
 
     auto update = [&](size_t i, size_t j) -> uint8_t {
         dp_table[i].assert_valid();
-        const auto& [chain_score_a, chain_score_inv_a, it_a, last_a, last_inv_a,
-                     start_inv_a, last_op_a, last_op_inv_a] = dp_table[i];
+        const auto& [chain_score_a, chain_score_inv_a, chain_score_inv_ext_a, it_a, last_a, last_inv_a,
+                     last_inv_ext_a, start_inv_a, last_op_a, last_op_inv_a] = dp_table[i];
 
         it_a->assert_valid();
         const auto& [rbegin_a, rend_a, rorientation_a, qbegin_a, qend_a, qorientation_a,
@@ -451,8 +452,8 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         SOffset mum_length_a = it_a->size();
 
         dp_table[j].assert_valid();
-        auto& [chain_score_b, chain_score_inv_b, it_b, last_b, last_inv_b, start_inv_b,
-               last_op_b, last_op_inv_b] = dp_table[j];
+        auto& [chain_score_b, chain_score_inv_b, chain_score_inv_ext_b, it_b, last_b, last_inv_b,
+               last_inv_ext_b, start_inv_b, last_op_b, last_op_inv_b] = dp_table[j];
 
         it_b->assert_valid();
         const auto& [rbegin_b, rend_b, rorientation_b, qbegin_b, qend_b, qorientation_b,
@@ -528,7 +529,6 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
                     last_op_b = LastOp::INVERTED;
                     chain_score_inv_b = base_chain_score;
                     last_inv_b = i;
-                    start_inv_b = j;
                     last_op_inv_b = LastOp::MATCH;
                 } else {
                     // std::cerr << "FTOF\t" << chain_score_a << " -> " << chain_score << "\t" << *it_a << "\t" << *it_b << "\n";
@@ -540,7 +540,6 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
                 last_op_b = LastOp::INVERTED;
                 chain_score_inv_b = base_chain_score;
                 last_inv_b = i;
-                start_inv_b = j;
                 last_op_inv_b = LastOp::MATCH;
 
                 return 2;
@@ -553,374 +552,388 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
 
         assert(chain_inversions);
         assert(mum_length_a > 0);
-        if (start_inv_a == ChainTableElem::npos)
-            return 0;
 
-        assert(start_inv_a < dp_table.size());
+        // a is in an inversion that start_a opened, and unclosed_a is the score of the
+        // chain up to a before that inversion is closed
+        auto update_inv = [&](size_t start_a, ChainScore unclosed_a) -> uint8_t {
+            assert(start_a < dp_table.size());
 
-        if (qorientation_b) { // inversion to the next inversion
-            assert(mum_length_b > 0);
+            if (qorientation_b) { // inversion to the next inversion
+                assert(mum_length_b > 0);
 
-            // must advance query, so we need qbegin_b < qbegin_a and qend_b < qend_a
-            if (qbegin_b >= qbegin_a || qend_b >= qend_a)
-                return 0;
-
-            assert(dp_table[start_inv_a].last_inv < dp_table.size());
-            auto prev_it = dp_table[dp_table[start_inv_a].last_inv].it;
-            assert(!prev_it->qorientation);
-            SOffset prev_qend = prev_it->qend;
-
-            size_t i_prev = prev_it - ranges.begin();
-            size_t i_start = dp_table[start_inv_a].it - ranges.begin();
-            size_t i_end = dp_table[j].it - ranges.begin();
-
-            assert(!ranges[i_prev].qorientation);
-            assert(ranges[i_start].qorientation);
-            assert(ranges[i_end].qorientation);
-
-            assert(prev_it->rbegin <= ranges[i_start].rbegin);
-            assert(prev_it->size() == 0 || prev_it->rbegin < ranges[i_start].rbegin);
-            assert(prev_it->rend < ranges[i_start].rend);
-            assert(prev_it->qbegin <= ranges[i_start].qbegin);
-            assert(prev_it->size() == 0 || prev_it->qbegin < ranges[i_start].qbegin);
-            assert(prev_qend < ranges[i_start].qend);
-
-            // the last forward anchor may touch or overlap the inversion, as long as
-            // something is left of b once it is trimmed. If the query of that anchor
-            // reaches a, then nothing can be, since the query of b has to end before a
-            if (prev_qend >= qbegin_a)
-                return 0;
-
-            auto [ql_1, query_w_1, query_rc_w_1, target_w_1, mum_length_1, q_begin, t_begin, eml_1]
-                = extract_gap_seqs_switch<false>(target, query, query_rc,
-                                                 ranges, i_prev, i_start, i_end);
-            assert(query_rc_w_1.empty());
-
-            // for reference
-            // // add this to rbegin, subtract this from qend
-            // Offset start_target_trim = std::max<SOffset>(ti_1 + target_w_1.size() - best_chain[i].rbegin, 0);
-
-            // // subtract this from qend, add this to rbegin
-            // Offset start_query_trim = std::max<SOffset>(best_chain[i].qend - qi_2, 0);
-
-            // Offset start_prefix_trim = std::max(start_target_trim, start_query_trim);
-
-            // // add this to qbegin, subtract this from rend
-            // Offset end_query_trim = std::max<SOffset>(qi_1 + query_w_1.size() - best_chain[j - 1].qbegin, 0);
-
-            // // subtract this from rend, add this to qbegin
-            // Offset end_target_trim = std::max<SOffset>(best_chain[j - 1].rend - ti_2, 0);
-
-            // Offset end_suffix_trim = std::max(end_query_trim, end_target_trim);
-
-            Offset start_target_trim = std::max<SOffset>(t_begin + target_w_1.size() - ranges[i_start].rbegin, 0);
-            Offset start_query_trim = 0; // unknown at this point
-            Offset start_prefix_trim = std::max(start_target_trim, start_query_trim);
-
-            Offset end_query_trim = std::max<SOffset>(q_begin + query_w_1.size() - ranges[i_end].qbegin, 0);
-            Offset end_target_trim = 0; // unknown at this point;
-            Offset end_suffix_trim = std::max(end_query_trim, end_target_trim);
-
-            if (i_start != i_end) {
-                if (start_prefix_trim >= ranges[i_start].size())
+                // must advance query, so we need qbegin_b < qbegin_a and qend_b < qend_a
+                if (qbegin_b >= qbegin_a || qend_b >= qend_a)
                     return 0;
 
-                if (end_suffix_trim >= ranges[i_end].size())
+                assert(dp_table[start_a].last_inv < dp_table.size());
+                auto prev_it = dp_table[dp_table[start_a].last_inv].it;
+                assert(!prev_it->qorientation);
+                SOffset prev_qend = prev_it->qend;
+
+                size_t i_prev = prev_it - ranges.begin();
+                size_t i_start = dp_table[start_a].it - ranges.begin();
+                size_t i_end = dp_table[j].it - ranges.begin();
+
+                assert(!ranges[i_prev].qorientation);
+                assert(ranges[i_start].qorientation);
+                assert(ranges[i_end].qorientation);
+
+                assert(prev_it->rbegin <= ranges[i_start].rbegin);
+                assert(prev_it->size() == 0 || prev_it->rbegin < ranges[i_start].rbegin);
+                assert(prev_it->rend < ranges[i_start].rend);
+                assert(prev_it->qbegin <= ranges[i_start].qbegin);
+                assert(prev_it->size() == 0 || prev_it->qbegin < ranges[i_start].qbegin);
+                assert(prev_qend < ranges[i_start].qend);
+
+                // the last forward anchor may touch or overlap the inversion, as long as
+                // something is left of b once it is trimmed. If the query of that anchor
+                // reaches a, then nothing can be, since the query of b has to end before a
+                if (prev_qend >= qbegin_a)
                     return 0;
 
-                // these next ones ensure that both begin and end coordinates advance after trimming
-                if (dp_table[i].it - ranges.begin() == static_cast<SOffset>(i_start) && ranges[i_start].rbegin + static_cast<SOffset>(start_prefix_trim) >= ranges[i_end].rbegin)
-                    return 0;
+                auto [ql_1, query_w_1, query_rc_w_1, target_w_1, mum_length_1, q_begin, t_begin, eml_1]
+                    = extract_gap_seqs_switch<false>(target, query, query_rc,
+                                                     ranges, i_prev, i_start, i_end);
+                assert(query_rc_w_1.empty());
 
-                if (dp_table[i].it - ranges.begin() == static_cast<SOffset>(i_start) && ranges[i_start].qend - static_cast<SOffset>(start_prefix_trim) <= ranges[i_end].qend)
-                    return 0;
+                // for reference
+                // // add this to rbegin, subtract this from qend
+                // Offset start_target_trim = std::max<SOffset>(ti_1 + target_w_1.size() - best_chain[i].rbegin, 0);
 
-                assert(ranges[dp_table[j].it - ranges.begin()].qbegin < ranges[dp_table[i].it - ranges.begin()].qbegin);
-                if (ranges[dp_table[j].it - ranges.begin()].qbegin + static_cast<SOffset>(end_suffix_trim) >= ranges[dp_table[i].it - ranges.begin()].qbegin)
-                    return 0;
-            } else {
-                if (start_prefix_trim + end_suffix_trim >= ranges[i_start].size())
-                    return 0;
-            }
+                // // subtract this from qend, add this to rbegin
+                // Offset start_query_trim = std::max<SOffset>(best_chain[i].qend - qi_2, 0);
 
-            SOffset o1 = rend_b - std::max(rbegin_b, rend_a);
-            assert(o1 >= 0);
-            assert(mum_length_b == 0 || o1 > 0);
+                // Offset start_prefix_trim = std::max(start_target_trim, start_query_trim);
 
-            SOffset o2 = std::min(qbegin_a, qend_b) - qbegin_b;
-            assert(o2 >= 0);
-            assert(mum_length_b == 0 || o2 > 0);
+                // // add this to qbegin, subtract this from rend
+                // Offset end_query_trim = std::max<SOffset>(qi_1 + query_w_1.size() - best_chain[j - 1].qbegin, 0);
 
-            SOffset overlap = std::min(o1, o2);
-            assert(overlap >= 0);
-            assert(mum_length_b == 0 || overlap > 0);
+                // // subtract this from rend, add this to qbegin
+                // Offset end_target_trim = std::max<SOffset>(best_chain[j - 1].rend - ti_2, 0);
 
-            // if the inversion closes at b, compute_invs() trims end_suffix_trim bases
-            // off the end of it
-            SOffset overlap_trim = overlap - static_cast<SOffset>(end_suffix_trim);
+                // Offset end_suffix_trim = std::max(end_query_trim, end_target_trim);
 
-            // b is only trimmed when its query reaches the last forward anchor, and
-            // then no further anchor can extend the inversion, so it has to close at b
-            if (overlap_trim <= 0)
-                return 0;
+                Offset start_target_trim = std::max<SOffset>(t_begin + target_w_1.size() - ranges[i_start].rbegin, 0);
+                Offset start_query_trim = 0; // unknown at this point
+                Offset start_prefix_trim = std::max(start_target_trim, start_query_trim);
 
-            // the query between b and a starts after the part of b that is left
-            ChainScore gap_score = get_gap_score(rend_a, rend_b, qbegin_b, qbegin_a, overlap)
-                                    + get_mismatch_score(rend_a, rbegin_b, rend_b, qbegin_b + overlap, qbegin_a + overlap, overlap);
+                Offset end_query_trim = std::max<SOffset>(q_begin + query_w_1.size() - ranges[i_end].qbegin, 0);
+                Offset end_target_trim = 0; // unknown at this point;
+                Offset end_suffix_trim = std::max(end_query_trim, end_target_trim);
 
-            ChainScore overlap_score_adj = get_overlap_score(*it_b, overlap, rend_b);
-            ChainScore overlap_trim_score_adj = get_overlap_score(*it_b, overlap_trim, rend_b - static_cast<SOffset>(end_suffix_trim));
+                if (i_start != i_end) {
+                    if (start_prefix_trim >= ranges[i_start].size())
+                        return 0;
 
-            ChainScore chain_score_open = chain_score_inv_a
-                    + gap_score
-                    + get_inv_score.operator()<false>(qbegin_b, qbegin_a);
+                    if (end_suffix_trim >= ranges[i_end].size())
+                        return 0;
 
-            // b is scored untrimmed here, since a further anchor may extend the inversion
-            ChainScore chain_score = chain_score_open + overlap_score_adj;
+                    // these next ones ensure that both begin and end coordinates advance after trimming
+                    if (dp_table[i].it - ranges.begin() == static_cast<SOffset>(i_start) && ranges[i_start].rbegin + static_cast<SOffset>(start_prefix_trim) >= ranges[i_end].rbegin)
+                        return 0;
 
-            SOffset t_end = t_begin + target_w_1.size() + eml_1;
-            SOffset q_end = q_begin + query_w_1.size() + eml_1;
+                    if (dp_table[i].it - ranges.begin() == static_cast<SOffset>(i_start) && ranges[i_start].qend - static_cast<SOffset>(start_prefix_trim) <= ranges[i_end].qend)
+                        return 0;
 
-            ChainScore close_gap_score =
-                get_gap_score(t_begin, t_end, q_begin, q_end, eml_1)
-                    + get_mismatch_score(t_begin, t_end - eml_1, t_end, q_begin, q_end, eml_1);
-
-            ChainScore close_overlap_score_adj = get_overlap_score(ranges[i_start], eml_1, t_end);
-
-            ChainScore chain_score_close = chain_score_open + overlap_trim_score_adj
-                    + close_overlap_score_adj + close_gap_score;
-
-            if (chain_score_close > chain_score_b) {
-                chain_score_b = chain_score_close;
-                last_b = i;
-                last_op_b = LastOp::INVERTED;
-
-                chain_score_inv_b = chain_score;
-                last_inv_b = i;
-                start_inv_b = start_inv_a;
-                last_op_inv_b = LastOp::INVERTED;
-
-                return 2;
-            } else if (chain_score > chain_score_inv_b) {
-                chain_score_inv_b = chain_score;
-                last_inv_b = i;
-                start_inv_b = start_inv_a;
-                last_op_inv_b = LastOp::INVERTED;
-                return 2;
-            }
-
-            return 1;
-        } else { // inversion to forward
-            assert(dp_table[start_inv_a].last_inv < dp_table.size());
-
-            auto prev_it = dp_table[dp_table[start_inv_a].last_inv].it;
-            assert(!prev_it->qorientation);
-
-            // SOffset prev_rend = prev_it->rend;
-            SOffset prev_qend = prev_it->qend;
-            if (prev_qend >= qbegin_b)
-                return 0;
-
-            auto start_it = dp_table[start_inv_a].it;
-            const auto& [rbegin_start, rend_start, rrc_start, qbegin_start, qend_start, qrc_start, left_trim_start,
-                         right_trim_start, entropy_start] = *start_it;
-            assert(qbegin_a <= qbegin_start);
-            assert(start_inv_a == i || qbegin_a < qbegin_start);
-            assert(qend_a <= qend_start);
-            assert(start_inv_a == i || qend_a < qend_start);
-            assert(start_it->size() > 0);
-
-            // make sure query is advanced
-            if (mum_length_b > 0 && (qend_start >= qend_b || qbegin_start >= qbegin_b))
-                return 0;
-
-            size_t i_prev = prev_it - ranges.begin();
-            size_t i_start = start_it - ranges.begin();
-            size_t i_end = dp_table[i].it - ranges.begin();
-            size_t i_next = dp_table[j].it - ranges.begin();
-            assert(!ranges[i_prev].qorientation);
-            assert(ranges[i_start].qorientation);
-            assert(ranges[i_end].qorientation);
-            assert(!ranges[i_next].qorientation);
-
-            auto [ql_1, query_w_1, query_rc_w_1, target_w_1, mum_length_1, q_begin_open, t_begin_open, overlap]
-                = extract_gap_seqs_switch<false>(target, query, query_rc,
-                                                 ranges,
-                                                 i_prev,
-                                                 i_start,
-                                                 i_end,
-                                                 i_next);
-            assert(q_begin_open == query_w_1.data() - query.data());
-            assert(t_begin_open == target_w_1.data() - target.data());
-
-            auto [ql_2, query_w_2, query_rc_w_2, target_w_2, mum_length_2, q_begin_close, t_begin_close, close_overlap]
-                = extract_gap_seqs_switch<true>(target, query, query_rc,
-                                                ranges,
-                                                i_prev,
-                                                i_start,
-                                                i_end,
-                                                i_next);
-            assert(q_begin_close == query_rc_w_2.data() - query.data());
-            assert(t_begin_close == target_w_2.data() - target.data());
-
-            // for reference
-            // // add this to rbegin, subtract this from qend
-            // Offset start_target_trim = std::max<SOffset>(ti_1 + target_w_1.size() - best_chain[i].rbegin, 0);
-
-            // // subtract this from qend, add this to rbegin
-            // Offset start_query_trim = std::max<SOffset>(best_chain[i].qend - qi_2, 0);
-
-            // Offset start_prefix_trim = std::max(start_target_trim, start_query_trim);
-
-            // // add this to qbegin, subtract this from rend
-            // Offset end_query_trim = std::max<SOffset>(qi_1 + query_w_1.size() - best_chain[j - 1].qbegin, 0);
-
-            // // subtract this from rend, add this to qbegin
-            // Offset end_target_trim = std::max<SOffset>(best_chain[j - 1].rend - ti_2, 0);
-
-            // Offset end_suffix_trim = std::max(end_query_trim, end_target_trim);
-
-            Offset start_target_trim = std::max<SOffset>(t_begin_open + target_w_1.size() - ranges[i_start].rbegin, 0);
-            Offset start_query_trim = std::max<SOffset>(ranges[i_start].qend - q_begin_close, 0);
-            Offset start_prefix_trim = std::max(start_target_trim, start_query_trim);
-
-            Offset end_query_trim = std::max<SOffset>(q_begin_open + query_w_1.size() - ranges[i_end].qbegin, 0);
-            Offset end_target_trim = std::max<SOffset>(ranges[i_end].rend - t_begin_close, 0);
-            Offset end_suffix_trim = std::max(end_query_trim, end_target_trim);
-
-            // the seed before i_end in the inversion
-            size_t i_end_pred = i_start;
-
-            if (i_start != i_end) {
-                if (start_prefix_trim >= ranges[i_start].size())
-                    return 0;
-
-                if (end_suffix_trim >= ranges[i_end].size())
-                    return 0;
-
-                // these next checks ensure that begin and end coordinates advance after trimming
-                // compute a backtrace to get the indices from i_start to i_end
-                std::vector<size_t> bt;
-                size_t dp_i_cur = i;
-                size_t i_cur = dp_table[dp_i_cur].it - ranges.begin();
-                assert(i_cur == i_end);
-                while (i_cur != i_start) {
-                    dp_i_cur = dp_table[dp_i_cur].last_inv;
-                    assert(dp_i_cur < dp_table.size());
-
-                    i_cur = dp_table[dp_i_cur].it - ranges.begin();
-                    assert(i_cur < ranges.size());
-
-                    if (i_cur != i_start)
-                        bt.emplace_back(i_cur);
+                    assert(ranges[dp_table[j].it - ranges.begin()].qbegin < ranges[dp_table[i].it - ranges.begin()].qbegin);
+                    if (ranges[dp_table[j].it - ranges.begin()].qbegin + static_cast<SOffset>(end_suffix_trim) >= ranges[dp_table[i].it - ranges.begin()].qbegin)
+                        return 0;
+                } else {
+                    if (start_prefix_trim + end_suffix_trim >= ranges[i_start].size())
+                        return 0;
                 }
 
-                size_t i_start_succ = bt.empty() ? i_end : bt.back();
-                i_end_pred = bt.empty() ? i_start : bt.front();
-                if (ranges[i_start].rbegin + static_cast<SOffset>(start_prefix_trim) >= ranges[i_start_succ].rbegin)
+                SOffset o1 = rend_b - std::max(rbegin_b, rend_a);
+                assert(o1 >= 0);
+                assert(mum_length_b == 0 || o1 > 0);
+
+                SOffset o2 = std::min(qbegin_a, qend_b) - qbegin_b;
+                assert(o2 >= 0);
+                assert(mum_length_b == 0 || o2 > 0);
+
+                SOffset overlap = std::min(o1, o2);
+                assert(overlap >= 0);
+                assert(mum_length_b == 0 || overlap > 0);
+
+                // if the inversion closes at b, compute_invs() trims end_suffix_trim bases
+                // off the end of it
+                SOffset overlap_trim = overlap - static_cast<SOffset>(end_suffix_trim);
+
+                // b is only trimmed when its query reaches the last forward anchor, and
+                // then no further anchor can extend the inversion, so it has to close at b
+                if (overlap_trim <= 0)
                     return 0;
 
-                if (ranges[i_end].rend - static_cast<SOffset>(end_suffix_trim) <= ranges[i_end_pred].rend)
+                // the query between b and a starts after the part of b that is left
+                ChainScore gap_score = get_gap_score(rend_a, rend_b, qbegin_b, qbegin_a, overlap)
+                                        + get_mismatch_score(rend_a, rbegin_b, rend_b, qbegin_b + overlap, qbegin_a + overlap, overlap);
+
+                ChainScore overlap_score_adj = get_overlap_score(*it_b, overlap, rend_b);
+                ChainScore overlap_trim_score_adj = get_overlap_score(*it_b, overlap_trim, rend_b - static_cast<SOffset>(end_suffix_trim));
+
+                ChainScore chain_score_open = unclosed_a
+                        + gap_score
+                        + get_inv_score.operator()<false>(qbegin_b, qbegin_a);
+
+                // b is scored untrimmed here, since a further anchor may extend the inversion
+                ChainScore chain_score = chain_score_open + overlap_score_adj;
+
+                SOffset t_end = t_begin + target_w_1.size() + eml_1;
+                SOffset q_end = q_begin + query_w_1.size() + eml_1;
+
+                ChainScore close_gap_score =
+                    get_gap_score(t_begin, t_end, q_begin, q_end, eml_1)
+                        + get_mismatch_score(t_begin, t_end - eml_1, t_end, q_begin, q_end, eml_1);
+
+                ChainScore close_overlap_score_adj = get_overlap_score(ranges[i_start], eml_1, t_end);
+
+                ChainScore chain_score_close = chain_score_open + overlap_trim_score_adj
+                        + close_overlap_score_adj + close_gap_score;
+
+                if (chain_score_close > chain_score_b) {
+                    chain_score_b = chain_score_close;
+                    last_b = i;
+                    last_op_b = LastOp::INVERTED;
+
+                    chain_score_inv_ext_b = chain_score;
+                    last_inv_ext_b = i;
+                    start_inv_b = start_a;
+
+                    return 2;
+                } else if (chain_score > chain_score_inv_ext_b) {
+                    chain_score_inv_ext_b = chain_score;
+                    last_inv_ext_b = i;
+                    start_inv_b = start_a;
+                    return 2;
+                }
+
+                return 1;
+            } else { // inversion to forward
+                assert(dp_table[start_a].last_inv < dp_table.size());
+
+                auto prev_it = dp_table[dp_table[start_a].last_inv].it;
+                assert(!prev_it->qorientation);
+
+                // SOffset prev_rend = prev_it->rend;
+                SOffset prev_qend = prev_it->qend;
+                if (prev_qend >= qbegin_b)
                     return 0;
 
-                assert(ranges[i_end].qbegin < ranges[i_end_pred].qbegin);
-                if (ranges[i_end].qbegin + static_cast<SOffset>(end_suffix_trim) >= ranges[i_end_pred].qbegin)
+                auto start_it = dp_table[start_a].it;
+                const auto& [rbegin_start, rend_start, rrc_start, qbegin_start, qend_start, qrc_start, left_trim_start,
+                             right_trim_start, entropy_start] = *start_it;
+                assert(qbegin_a <= qbegin_start);
+                assert(start_a == i || qbegin_a < qbegin_start);
+                assert(qend_a <= qend_start);
+                assert(start_a == i || qend_a < qend_start);
+                assert(start_it->size() > 0);
+
+                // make sure query is advanced
+                if (mum_length_b > 0 && (qend_start >= qend_b || qbegin_start >= qbegin_b))
                     return 0;
 
-                assert(ranges[i_start].qend > ranges[i_start_succ].qend);
-                if (ranges[i_start].qend - static_cast<SOffset>(start_prefix_trim) <= ranges[i_start_succ].qend)
-                    return 0;
-            } else {
-                if (start_prefix_trim + end_suffix_trim >= ranges[i_start].size())
-                    return 0;
+                size_t i_prev = prev_it - ranges.begin();
+                size_t i_start = start_it - ranges.begin();
+                size_t i_end = dp_table[i].it - ranges.begin();
+                size_t i_next = dp_table[j].it - ranges.begin();
+                assert(!ranges[i_prev].qorientation);
+                assert(ranges[i_start].qorientation);
+                assert(ranges[i_end].qorientation);
+                assert(!ranges[i_next].qorientation);
+
+                auto [ql_1, query_w_1, query_rc_w_1, target_w_1, mum_length_1, q_begin_open, t_begin_open, overlap]
+                    = extract_gap_seqs_switch<false>(target, query, query_rc,
+                                                     ranges,
+                                                     i_prev,
+                                                     i_start,
+                                                     i_end,
+                                                     i_next);
+                assert(q_begin_open == query_w_1.data() - query.data());
+                assert(t_begin_open == target_w_1.data() - target.data());
+
+                auto [ql_2, query_w_2, query_rc_w_2, target_w_2, mum_length_2, q_begin_close, t_begin_close, close_overlap]
+                    = extract_gap_seqs_switch<true>(target, query, query_rc,
+                                                    ranges,
+                                                    i_prev,
+                                                    i_start,
+                                                    i_end,
+                                                    i_next);
+                assert(q_begin_close == query_rc_w_2.data() - query.data());
+                assert(t_begin_close == target_w_2.data() - target.data());
+
+                // for reference
+                // // add this to rbegin, subtract this from qend
+                // Offset start_target_trim = std::max<SOffset>(ti_1 + target_w_1.size() - best_chain[i].rbegin, 0);
+
+                // // subtract this from qend, add this to rbegin
+                // Offset start_query_trim = std::max<SOffset>(best_chain[i].qend - qi_2, 0);
+
+                // Offset start_prefix_trim = std::max(start_target_trim, start_query_trim);
+
+                // // add this to qbegin, subtract this from rend
+                // Offset end_query_trim = std::max<SOffset>(qi_1 + query_w_1.size() - best_chain[j - 1].qbegin, 0);
+
+                // // subtract this from rend, add this to qbegin
+                // Offset end_target_trim = std::max<SOffset>(best_chain[j - 1].rend - ti_2, 0);
+
+                // Offset end_suffix_trim = std::max(end_query_trim, end_target_trim);
+
+                Offset start_target_trim = std::max<SOffset>(t_begin_open + target_w_1.size() - ranges[i_start].rbegin, 0);
+                Offset start_query_trim = std::max<SOffset>(ranges[i_start].qend - q_begin_close, 0);
+                Offset start_prefix_trim = std::max(start_target_trim, start_query_trim);
+
+                Offset end_query_trim = std::max<SOffset>(q_begin_open + query_w_1.size() - ranges[i_end].qbegin, 0);
+                Offset end_target_trim = std::max<SOffset>(ranges[i_end].rend - t_begin_close, 0);
+                Offset end_suffix_trim = std::max(end_query_trim, end_target_trim);
+
+                // the seed before i_end in the inversion
+                size_t i_end_pred = i_start;
+
+                if (i_start != i_end) {
+                    if (start_prefix_trim >= ranges[i_start].size())
+                        return 0;
+
+                    if (end_suffix_trim >= ranges[i_end].size())
+                        return 0;
+
+                    // these next checks ensure that begin and end coordinates advance after trimming
+                    // compute a backtrace to get the indices from i_start to i_end
+                    std::vector<size_t> bt;
+                    size_t dp_i_cur = i;
+                    size_t i_cur = dp_table[dp_i_cur].it - ranges.begin();
+                    assert(i_cur == i_end);
+                    while (i_cur != i_start) {
+                        dp_i_cur = dp_table[dp_i_cur].last_inv_ext;
+                        assert(dp_i_cur < dp_table.size());
+
+                        i_cur = dp_table[dp_i_cur].it - ranges.begin();
+                        assert(i_cur < ranges.size());
+
+                        if (i_cur != i_start)
+                            bt.emplace_back(i_cur);
+                    }
+
+                    size_t i_start_succ = bt.empty() ? i_end : bt.back();
+                    i_end_pred = bt.empty() ? i_start : bt.front();
+                    if (ranges[i_start].rbegin + static_cast<SOffset>(start_prefix_trim) >= ranges[i_start_succ].rbegin)
+                        return 0;
+
+                    if (ranges[i_end].rend - static_cast<SOffset>(end_suffix_trim) <= ranges[i_end_pred].rend)
+                        return 0;
+
+                    assert(ranges[i_end].qbegin < ranges[i_end_pred].qbegin);
+                    if (ranges[i_end].qbegin + static_cast<SOffset>(end_suffix_trim) >= ranges[i_end_pred].qbegin)
+                        return 0;
+
+                    assert(ranges[i_start].qend > ranges[i_start_succ].qend);
+                    if (ranges[i_start].qend - static_cast<SOffset>(start_prefix_trim) <= ranges[i_start_succ].qend)
+                        return 0;
+                } else {
+                    if (start_prefix_trim + end_suffix_trim >= ranges[i_start].size())
+                        return 0;
+                }
+
+                assert(overlap >= 0);
+                assert(mum_length_b == 0 || overlap > 0);
+                assert(close_overlap >= 0);
+                assert(mum_length_b == 0 || close_overlap > 0);
+
+                // compute_invs() trims start_prefix_trim bases off the start of the opening
+                // seed and end_suffix_trim bases off the end of the closing seed, so score
+                // the inversion with the coordinates it has after that
+                SOffset t_inv_begin = ranges[i_start].rbegin + static_cast<SOffset>(start_prefix_trim);
+                SOffset q_inv_end = ranges[i_start].qend - static_cast<SOffset>(start_prefix_trim);
+                SOffset t_inv_end = ranges[i_end].rend - static_cast<SOffset>(end_suffix_trim);
+                SOffset q_inv_begin = ranges[i_end].qbegin + static_cast<SOffset>(end_suffix_trim);
+                assert(t_begin_open <= t_inv_begin);
+                assert(t_inv_end <= ranges[i_next].rbegin);
+                assert(q_begin_open <= q_inv_begin);
+                assert(q_inv_end <= ranges[i_next].qbegin);
+
+                // the bases left in the opening seed
+                SOffset overlap_trim = (i_start != i_end ? ranges[i_start].rend : t_inv_end) - t_inv_begin;
+                assert(overlap_trim > 0);
+                assert(overlap_trim <= overlap);
+
+                ChainScore overlap_score_adj = get_overlap_score(ranges[i_start], overlap_trim, t_inv_begin + overlap_trim);
+
+                // the bases that the closing seed still adds to the inversion
+                SOffset close_overlap_trim = overlap_trim;
+                if (i_start != i_end && end_suffix_trim > 0) {
+                    // the closing seed was scored untrimmed when it was added to the
+                    // inversion, so replace that score
+                    const Ranges &end_pred = ranges[i_end_pred];
+                    SOffset close_overlap_inv = std::min(rend_a - std::max(rbegin_a, end_pred.rend),
+                                                         std::min(end_pred.qbegin, qend_a) - qbegin_a);
+                    close_overlap_trim = close_overlap_inv - static_cast<SOffset>(end_suffix_trim);
+                    assert(close_overlap_trim > 0);
+
+                    overlap_score_adj += get_overlap_score(*it_a, close_overlap_trim, t_inv_end)
+                                            - get_overlap_score(*it_a, close_overlap_inv, rend_a);
+                }
+
+                // forward seeds are never trimmed, so the next one is scored in full
+                ChainScore close_overlap_score_adj = get_overlap_score(ranges[i_next], close_overlap, ranges[i_next].rend);
+
+                SOffset t_end_open = t_inv_begin + overlap_trim;
+                SOffset q_end_open_1 = q_inv_begin + overlap_trim;
+
+                SOffset t_end_close = t_begin_close + target_w_2.size() + close_overlap;
+                SOffset q_end_close_2 = q_begin_close + query_rc_w_2.size() + close_overlap;
+
+                // the query between the forward seeds and the inversion is not inverted
+                ChainScore open_gap_score_fw = get_gap_score(t_begin_open, t_end_open, q_begin_open, q_end_open_1, overlap_trim)
+                        + get_mismatch_score(t_begin_open, t_end_open - overlap_trim, t_end_open, q_begin_open, q_end_open_1, overlap_trim);
+                ChainScore close_gap_score_fw = get_gap_score(t_inv_end, t_end_close, q_inv_end, q_end_close_2, close_overlap)
+                        + get_mismatch_score(t_inv_end, t_end_close - close_overlap, t_end_close, q_inv_end, q_end_close_2, close_overlap);
+
+                // the query between the forward seeds and the inversion is inverted too
+                SOffset q_begin_open_2 = q_inv_end;
+                SOffset q_end_open_2 = ranges[i_next].qbegin + overlap_trim;
+                ChainScore open_gap_score_bw = get_gap_score(t_begin_open, t_end_open, q_begin_open_2, q_end_open_2, overlap_trim)
+                        + get_mismatch_score(t_begin_open, t_end_open - overlap_trim, t_end_open, q_begin_open_2, q_end_open_2, overlap_trim);
+
+                SOffset q_begin_close_1 = q_begin_open;
+                SOffset q_end_close_1 = q_inv_begin + close_overlap;
+                ChainScore close_gap_score_bw = get_gap_score(t_inv_end, t_end_close, q_begin_close_1, q_end_close_1, close_overlap)
+                        + get_mismatch_score(t_inv_end, t_end_close - close_overlap, t_end_close, q_begin_close_1, q_end_close_1, close_overlap);
+
+                ChainScore close_gap_score = std::max(open_gap_score_fw + close_gap_score_fw,
+                                                 open_gap_score_bw + close_gap_score_bw);
+
+                ChainScore chain_score = unclosed_a
+                                        + close_gap_score
+                                        + overlap_score_adj + close_overlap_score_adj;
+
+                if (chain_score > chain_score_b) {
+                    // std::cerr << "ITOF\t" << chain_score_a << " -> " << chain_score << "\t" << *it_a << "\t" << *it_b << "\n";
+                    chain_score_b = chain_score;
+                    last_b = i;
+
+                    // keep track of which state of a the inversion was closed from
+                    last_op_b = start_a == i ? LastOp::MATCH : LastOp::INVERTED;
+                    return 2;
+                // } else {
+                //     std::cerr << "ITOFfail\t" << chain_score_a << " -> " << chain_score << " <= " << chain_score_b << "\t" << *it_a << "\t" << *it_b << "\n";
+                }
+
+                return 1;
             }
 
-            assert(overlap >= 0);
-            assert(mum_length_b == 0 || overlap > 0);
-            assert(close_overlap >= 0);
-            assert(mum_length_b == 0 || close_overlap > 0);
+            return 0;
+        };
 
-            // compute_invs() trims start_prefix_trim bases off the start of the opening
-            // seed and end_suffix_trim bases off the end of the closing seed, so score
-            // the inversion with the coordinates it has after that
-            SOffset t_inv_begin = ranges[i_start].rbegin + static_cast<SOffset>(start_prefix_trim);
-            SOffset q_inv_end = ranges[i_start].qend - static_cast<SOffset>(start_prefix_trim);
-            SOffset t_inv_end = ranges[i_end].rend - static_cast<SOffset>(end_suffix_trim);
-            SOffset q_inv_begin = ranges[i_end].qbegin + static_cast<SOffset>(end_suffix_trim);
-            assert(t_begin_open <= t_inv_begin);
-            assert(t_inv_end <= ranges[i_next].rbegin);
-            assert(q_begin_open <= q_inv_begin);
-            assert(q_inv_end <= ranges[i_next].qbegin);
+        uint8_t updated = 0;
 
-            // the bases left in the opening seed
-            SOffset overlap_trim = (i_start != i_end ? ranges[i_start].rend : t_inv_end) - t_inv_begin;
-            assert(overlap_trim > 0);
-            assert(overlap_trim <= overlap);
+        // a opened the inversion
+        if (last_inv_a != ChainTableElem::npos)
+            updated = std::max(updated, update_inv(i, chain_score_inv_a));
 
-            ChainScore overlap_score_adj = get_overlap_score(ranges[i_start], overlap_trim, t_inv_begin + overlap_trim);
+        // a extended the inversion that start_inv_a opened
+        if (last_inv_ext_a != ChainTableElem::npos)
+            updated = std::max(updated, update_inv(start_inv_a, chain_score_inv_ext_a));
 
-            // the bases that the closing seed still adds to the inversion
-            SOffset close_overlap_trim = overlap_trim;
-            if (i_start != i_end && end_suffix_trim > 0) {
-                // the closing seed was scored untrimmed when it was added to the
-                // inversion, so replace that score
-                const Ranges &end_pred = ranges[i_end_pred];
-                SOffset close_overlap_inv = std::min(rend_a - std::max(rbegin_a, end_pred.rend),
-                                                     std::min(end_pred.qbegin, qend_a) - qbegin_a);
-                close_overlap_trim = close_overlap_inv - static_cast<SOffset>(end_suffix_trim);
-                assert(close_overlap_trim > 0);
-
-                overlap_score_adj += get_overlap_score(*it_a, close_overlap_trim, t_inv_end)
-                                        - get_overlap_score(*it_a, close_overlap_inv, rend_a);
-            }
-
-            // forward seeds are never trimmed, so the next one is scored in full
-            ChainScore close_overlap_score_adj = get_overlap_score(ranges[i_next], close_overlap, ranges[i_next].rend);
-
-            SOffset t_end_open = t_inv_begin + overlap_trim;
-            SOffset q_end_open_1 = q_inv_begin + overlap_trim;
-
-            SOffset t_end_close = t_begin_close + target_w_2.size() + close_overlap;
-            SOffset q_end_close_2 = q_begin_close + query_rc_w_2.size() + close_overlap;
-
-            // the query between the forward seeds and the inversion is not inverted
-            ChainScore open_gap_score_fw = get_gap_score(t_begin_open, t_end_open, q_begin_open, q_end_open_1, overlap_trim)
-                    + get_mismatch_score(t_begin_open, t_end_open - overlap_trim, t_end_open, q_begin_open, q_end_open_1, overlap_trim);
-            ChainScore close_gap_score_fw = get_gap_score(t_inv_end, t_end_close, q_inv_end, q_end_close_2, close_overlap)
-                    + get_mismatch_score(t_inv_end, t_end_close - close_overlap, t_end_close, q_inv_end, q_end_close_2, close_overlap);
-
-            // the query between the forward seeds and the inversion is inverted too
-            SOffset q_begin_open_2 = q_inv_end;
-            SOffset q_end_open_2 = ranges[i_next].qbegin + overlap_trim;
-            ChainScore open_gap_score_bw = get_gap_score(t_begin_open, t_end_open, q_begin_open_2, q_end_open_2, overlap_trim)
-                    + get_mismatch_score(t_begin_open, t_end_open - overlap_trim, t_end_open, q_begin_open_2, q_end_open_2, overlap_trim);
-
-            SOffset q_begin_close_1 = q_begin_open;
-            SOffset q_end_close_1 = q_inv_begin + close_overlap;
-            ChainScore close_gap_score_bw = get_gap_score(t_inv_end, t_end_close, q_begin_close_1, q_end_close_1, close_overlap)
-                    + get_mismatch_score(t_inv_end, t_end_close - close_overlap, t_end_close, q_begin_close_1, q_end_close_1, close_overlap);
-
-            ChainScore close_gap_score = std::max(open_gap_score_fw + close_gap_score_fw,
-                                             open_gap_score_bw + close_gap_score_bw);
-
-            ChainScore chain_score = chain_score_inv_a
-                                    + close_gap_score
-                                    + overlap_score_adj + close_overlap_score_adj;
-
-            if (chain_score > chain_score_b) {
-                // std::cerr << "ITOF\t" << chain_score_a << " -> " << chain_score << "\t" << *it_a << "\t" << *it_b << "\n";
-                chain_score_b = chain_score;
-                last_b = i;
-                last_op_b = LastOp::MATCH;
-                return 2;
-            // } else {
-            //     std::cerr << "ITOFfail\t" << chain_score_a << " -> " << chain_score << " <= " << chain_score_b << "\t" << *it_a << "\t" << *it_b << "\n";
-            }
-
-            return 1;
-        }
-
-        return 0;
+        return updated;
     };
 
     ProgressBar progress_bar(dp_table.size() * (dp_table.size() - 1) / 2,
@@ -942,22 +955,34 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
     assert(best_score >= ScoreModel::ninf_s);
 
     if (best_score > ScoreModel::ninf_s) {
-        assert(dp_table[i].last_op == LastOp::MATCH);
+        assert(dp_table[i].last_op != LastOp::CLIPPED);
 
+        // i is always a forward anchor here
         while (i < dp_table.size()) {
-            ret_val.emplace_back(*dp_table[i].it);
-            assert(dp_table[i].last_op != LastOp::CLIPPED || dp_table[i].last == ChainTableElem::npos);
+            const auto &elem = dp_table[i];
+            assert(!elem.it->qorientation);
+            assert(elem.last_op != LastOp::CLIPPED || elem.last == ChainTableElem::npos);
+            ret_val.emplace_back(*elem.it);
 
-            if (dp_table[i].last_op == LastOp::INVERTED) {
+            i = elem.last;
+            if (i < dp_table.size() && dp_table[i].it->qorientation) {
+                // this anchor closed an inversion that ends at i
+                ret_val.emplace_back(*dp_table[i].it);
+
+                if (elem.last_op == LastOp::INVERTED) {
+                    // i extended the inversion, so go back to the anchor that opened it
+                    size_t start = dp_table[i].start_inv;
+                    assert(start < dp_table.size());
+                    while (i != start) {
+                        i = dp_table[i].last_inv_ext;
+                        assert(i < dp_table.size());
+                        ret_val.emplace_back(*dp_table[i].it);
+                    }
+                }
+
+                // continue from the forward anchor before the inversion
                 i = dp_table[i].last_inv;
                 assert(i < dp_table.size());
-                while (dp_table[i].last_op_inv == LastOp::INVERTED) {
-                    ret_val.emplace_back(*dp_table[i].it);
-                    i = dp_table[i].last_inv;
-                    assert(i < dp_table.size());
-                }
-            } else {
-                i = dp_table[i].last;
             }
         }
     }

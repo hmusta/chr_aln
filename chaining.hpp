@@ -55,30 +55,54 @@ struct ChainTableElem {
     static constexpr size_t npos = std::numeric_limits<size_t>::max() / 2;
     using It = typename std::vector<Ranges>::const_iterator;
 
-    ChainTableElem(ChainScore cs, ChainScore csi, It i,
+    ChainTableElem(ChainScore cs, ChainScore csi, ChainScore csie, It i,
                    size_t l = ChainTableElem::npos,
                    size_t li = ChainTableElem::npos,
+                   size_t lie = ChainTableElem::npos,
                    size_t si = ChainTableElem::npos,
                    LastOp lo = LastOp::CLIPPED,
                    LastOp loi = LastOp::CLIPPED)
-        : chain_score(cs), chain_score_inv(csi), it(i),
-          last(l), last_inv(li), start_inv(si),
+        : chain_score(cs), chain_score_inv(csi), chain_score_inv_ext(csie), it(i),
+          last(l), last_inv(li), last_inv_ext(lie), start_inv(si),
           last_op(lo), last_op_inv(loi) { assert_valid(); }
 
     void assert_valid() const {
         assert((last == npos) == (last_op == LastOp::CLIPPED));
         assert((last_inv == npos) == (last_op_inv == LastOp::CLIPPED));
+        assert((last_inv_ext == npos) == (start_inv == npos));
         assert(last == npos || last_op == LastOp::MATCH || last_op == LastOp::INVERTED);
-        assert(last_inv == npos || last_op_inv == LastOp::MATCH || last_op_inv == LastOp::INVERTED);
+        assert(last_inv == npos || last_op_inv == LastOp::MATCH);
     }
 
+    // the best score of a chain that ends at this anchor. If the anchor is in an
+    // inversion, this is the score with the inversion closed after it
     ChainScore chain_score;
+
+    // the unclosed score of an anchor in an inversion, i.e., the score before the
+    // inversion is closed, if the last operation was an inversion open
     ChainScore chain_score_inv;
+
+    // the unclosed score if the last operation was an inversion extension
+    ChainScore chain_score_inv_ext;
+
     It it;
+
     size_t last;
+
+    // the forward anchor that this anchor opened an inversion after
     size_t last_inv;
+
+    // the anchor that this anchor extended an inversion from, and the anchor that
+    // opened that inversion
+    size_t last_inv_ext;
     size_t start_inv;
+
+    // for a forward anchor that closes an inversion, this is MATCH if the last anchor
+    // of the inversion opened it and INVERTED if that anchor extended it
     LastOp last_op;
+
+    // TODO: remove this. It is MATCH exactly when last_inv is set, so it carries no
+    // information of its own
     LastOp last_op_inv;
 };
 
