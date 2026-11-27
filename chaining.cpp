@@ -350,8 +350,9 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
 
     auto get_overlap_score = [&target,&chain_score_model,&target_idx](const Ranges &seed, SOffset overlap, SOffset rend) -> ChainScore {
         std::ignore = seed;
-        assert(rend == seed.rend);
-        assert(overlap <= static_cast<SOffset>(seed.size()));
+        assert(overlap >= 0);
+        assert(rend <= seed.rend);
+        assert(rend - overlap >= seed.rbegin);
 
         std::string_view target_w(target.data() + rend - overlap, target.data() + rend);
         return chain_score_model.get_match_score_logodds(target_idx, target_w);
@@ -743,6 +744,9 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
             Offset end_target_trim = std::max<SOffset>(ranges[i_end].rend - t_begin_close, 0);
             Offset end_suffix_trim = std::max(end_query_trim, end_target_trim);
 
+            // the seed before i_end in the inversion
+            size_t i_end_pred = i_start;
+
             if (i_start != i_end) {
                 if (start_prefix_trim >= ranges[i_start].size())
                     return 0;
@@ -768,7 +772,7 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
                 }
 
                 size_t i_start_succ = bt.empty() ? i_end : bt.back();
-                size_t i_end_pred = bt.empty() ? i_start : bt.front();
+                i_end_pred = bt.empty() ? i_start : bt.front();
                 if (ranges[i_start].rbegin + static_cast<SOffset>(start_prefix_trim) >= ranges[i_start_succ].rbegin)
                     return 0;
 
@@ -792,35 +796,65 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
             assert(close_overlap >= 0);
             assert(mum_length_b == 0 || close_overlap > 0);
 
-            ChainScore overlap_score_adj = get_overlap_score(ranges[i_start], overlap, ranges[i_start].rend);
+            // compute_invs() trims start_prefix_trim bases off the start of the opening
+            // seed and end_suffix_trim bases off the end of the closing seed, so score
+            // the inversion with the coordinates it has after that
+            SOffset t_inv_begin = ranges[i_start].rbegin + static_cast<SOffset>(start_prefix_trim);
+            SOffset q_inv_end = ranges[i_start].qend - static_cast<SOffset>(start_prefix_trim);
+            SOffset t_inv_end = ranges[i_end].rend - static_cast<SOffset>(end_suffix_trim);
+            SOffset q_inv_begin = ranges[i_end].qbegin + static_cast<SOffset>(end_suffix_trim);
+            assert(t_begin_open <= t_inv_begin);
+            assert(t_inv_end <= ranges[i_next].rbegin);
+            assert(q_begin_open <= q_inv_begin);
+            assert(q_inv_end <= ranges[i_next].qbegin);
+
+            // the bases left in the opening seed
+            SOffset overlap_trim = (i_start != i_end ? ranges[i_start].rend : t_inv_end) - t_inv_begin;
+            assert(overlap_trim > 0);
+            assert(overlap_trim <= overlap);
+
+            ChainScore overlap_score_adj = get_overlap_score(ranges[i_start], overlap_trim, t_inv_begin + overlap_trim);
+
+            // the bases that the closing seed still adds to the inversion
+            SOffset close_overlap_trim = overlap_trim;
+            if (i_start != i_end && end_suffix_trim > 0) {
+                // the closing seed was scored untrimmed when it was added to the
+                // inversion, so replace that score
+                const Ranges &end_pred = ranges[i_end_pred];
+                SOffset close_overlap_inv = std::min(rend_a - std::max(rbegin_a, end_pred.rend),
+                                                     std::min(end_pred.qbegin, qend_a) - qbegin_a);
+                close_overlap_trim = close_overlap_inv - static_cast<SOffset>(end_suffix_trim);
+                assert(close_overlap_trim > 0);
+
+                overlap_score_adj += get_overlap_score(*it_a, close_overlap_trim, t_inv_end)
+                                        - get_overlap_score(*it_a, close_overlap_inv, rend_a);
+            }
+
+            // forward seeds are never trimmed, so the next one is scored in full
             ChainScore close_overlap_score_adj = get_overlap_score(ranges[i_next], close_overlap, ranges[i_next].rend);
 
-            SOffset t_end_open = t_begin_open + target_w_1.size() + overlap;
-            SOffset q_end_open_1 = q_begin_open + query_w_1.size() + overlap;
+            SOffset t_end_open = t_inv_begin + overlap_trim;
+            SOffset q_end_open_1 = q_inv_begin + overlap_trim;
 
             SOffset t_end_close = t_begin_close + target_w_2.size() + close_overlap;
             SOffset q_end_close_2 = q_begin_close + query_rc_w_2.size() + close_overlap;
 
-            ChainScore open_gap_score_fw = get_gap_score(t_begin_open, t_end_open, q_begin_open, q_end_open_1, overlap)
-                    + get_mismatch_score(t_begin_open, t_end_open - overlap, t_end_open, q_begin_open, q_end_open_1, overlap);
-            ChainScore close_gap_score_fw = get_gap_score(t_begin_close, t_end_close, q_begin_close, q_end_close_2, close_overlap)
-                    + get_mismatch_score(t_begin_close, t_end_close - close_overlap, t_end_close, q_begin_close, q_end_close_2, close_overlap);
+            // the query between the forward seeds and the inversion is not inverted
+            ChainScore open_gap_score_fw = get_gap_score(t_begin_open, t_end_open, q_begin_open, q_end_open_1, overlap_trim)
+                    + get_mismatch_score(t_begin_open, t_end_open - overlap_trim, t_end_open, q_begin_open, q_end_open_1, overlap_trim);
+            ChainScore close_gap_score_fw = get_gap_score(t_inv_end, t_end_close, q_inv_end, q_end_close_2, close_overlap)
+                    + get_mismatch_score(t_inv_end, t_end_close - close_overlap, t_end_close, q_inv_end, q_end_close_2, close_overlap);
 
-            // SOffset q_begin_open_2 = q_begin_open;
-            // SOffset q_end_open_2 = q_begin_open + query_rc_w_1.size() + overlap;
-            SOffset q_begin_open_2 = query.size() - (query_rc_w_1.data() + query_rc_w_1.size() - query_rc.data());
-            // assert(q_begin_open_2 == q_begin_open);
-            SOffset q_end_open_2 = query.size() - (query_rc_w_1.data() - overlap - query_rc.data());
-            ChainScore open_gap_score_bw = get_gap_score(t_begin_open, t_end_open, q_begin_open_2, q_end_open_2, overlap)
-                    + get_mismatch_score(t_begin_open, t_end_open - overlap, t_end_open, q_begin_open_2, q_end_open_2, overlap);
+            // the query between the forward seeds and the inversion is inverted too
+            SOffset q_begin_open_2 = q_inv_end;
+            SOffset q_end_open_2 = ranges[i_next].qbegin + overlap_trim;
+            ChainScore open_gap_score_bw = get_gap_score(t_begin_open, t_end_open, q_begin_open_2, q_end_open_2, overlap_trim)
+                    + get_mismatch_score(t_begin_open, t_end_open - overlap_trim, t_end_open, q_begin_open_2, q_end_open_2, overlap_trim);
 
-            // SOffset q_begin_close_1 = q_begin_close;
-            // SOffset q_end_close_1 = q_end_close_2;
-            SOffset q_begin_close_1 = query.size() - (query_w_2.data() + query_w_2.size() - query_rc.data());
-            SOffset q_end_close_1 = query.size() - (query_w_2.data() - query_rc.data()) + close_overlap;
-            // assert(q_end_close_1 == q_end_close_2);
-            ChainScore close_gap_score_bw = get_gap_score(t_begin_close, t_end_close, q_begin_close_1, q_end_close_1, close_overlap)
-                    + get_mismatch_score(t_begin_close, t_end_close - close_overlap, t_end_close, q_begin_close_1, q_end_close_1, close_overlap);
+            SOffset q_begin_close_1 = q_begin_open;
+            SOffset q_end_close_1 = q_inv_begin + close_overlap;
+            ChainScore close_gap_score_bw = get_gap_score(t_inv_end, t_end_close, q_begin_close_1, q_end_close_1, close_overlap)
+                    + get_mismatch_score(t_inv_end, t_end_close - close_overlap, t_end_close, q_begin_close_1, q_end_close_1, close_overlap);
 
             ChainScore close_gap_score = std::max(open_gap_score_fw + close_gap_score_fw,
                                              open_gap_score_bw + close_gap_score_bw);

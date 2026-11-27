@@ -144,6 +144,82 @@ TEST(ChainingTest, Overlap) {
     EXPECT_EQ(5u, chain.size());
 }
 
+// An (AAT)n(ATT)m microsatellite is its own reverse complement, so an indel in it
+// produces a reverse-complement seed across the AAT/ATT junction that overlaps the
+// forward seeds on both sides. Only the few bases between those forward seeds are
+// left for it to explain, which is not worth an inversion.
+TEST(ChainingTest, NoShortInvBetweenOverlappingForwardSeeds) {
+    // HG002 chr19_PATERNAL:39165925-39166163 vs. chr19_MATERNAL:38933685-38933926
+    std::string seed_a = "AACTCCTGACCTCAGGTGATCCACCTGCCTCAGCCTCCCAAAGTGCTCAGATTACAGGCA"
+                         "TGAGCCACCGTGCCTGGCCTCCCATTATTTAACTCAAAATAATAATAATAATAAT";
+    std::string target_gap = "AATA";
+    std::string query_gap = "TATTATT";
+    std::string seed_c = "ATTATTATTATTATTATTATTATTTGAGATGGAGTTTCGTTCTTGTTGCCCAGGCTGGAG"
+                         "TGCAATGGCTCGATCTCGACTCACCGCAACCTCCGGCTCCCAGGTTCAAGCAATTCTTCT";
+
+    std::string target = seed_a + target_gap + seed_c;
+    std::string query = seed_a + query_gap + seed_c;
+    std::string query_rc = reverse_complement(query);
+    SeqIndex target_idx(target);
+    SeqIndex query_idx(query);
+    SeqIndex query_rc_idx(query_rc);
+
+    // the reverse-complement seed is centered on the target gap and extends this
+    // far into the forward seed on each side
+    const size_t inv_flank = 18;
+    const size_t inv_begin = seed_a.size() - inv_flank;
+    const size_t inv_end = seed_a.size() + target_gap.size() + inv_flank;
+
+    std::vector<Ranges> ranges;
+    ranges.emplace_back(0, seed_a.size(), false,
+                        0, seed_a.size(), false);
+    ranges.emplace_back(inv_begin, inv_end, false,
+                        inv_begin, inv_end, true);
+    ranges.emplace_back(target.size() - seed_c.size(), target.size(), false,
+                        query.size() - seed_c.size(), query.size(), false);
+
+    for (const auto &range : ranges) {
+        ASSERT_TRUE(range.check_equal(target, query, query_rc)) << range;
+    }
+
+    // if the reverse-complement seed were chained between the two forward seeds,
+    // trimming it against them would leave only the target gap
+    {
+        std::vector<Ranges> chain_with_inv;
+        chain_with_inv.emplace_back(0, 0, false, 0, 0, false);
+        chain_with_inv.insert(chain_with_inv.end(), ranges.begin(), ranges.end());
+        chain_with_inv.emplace_back(target.size(), target.size(), false,
+                                    query.size(), query.size(), false);
+
+        compute_invs(target, query, query_rc, chain_with_inv);
+        ASSERT_EQ(target_gap.size(), chain_with_inv[2].size()) << chain_with_inv[2];
+    }
+
+    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 31);
+    bool check_inversions = true;
+
+    auto [chain, chain_score]
+            = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, check_inversions);
+
+    ASSERT_LE(2u, chain.size());
+    EXPECT_EQ(0u, chain.front().size());
+    EXPECT_EQ(0u, chain.back().size());
+
+    for (const auto &range : chain) {
+        EXPECT_FALSE(range.qorientation)
+            << "chain (score " << chain_score << ") includes reverse-complement seed " << range
+            << "; inv_open_s: " << chain_score_model.inv_open_s;
+    }
+
+    ASSERT_LT(1u, chain.size());
+    EXPECT_EQ(ranges[0], chain[1]);
+
+    ASSERT_LT(2u, chain.size());
+    EXPECT_EQ(ranges[2], chain[2]);
+
+    EXPECT_EQ(4u, chain.size());
+}
+
 TEST(ChainingTest, MismatchScoring) {
     std::string seq = "GCTAGCTAGTAGCGATCTTGTATATATAAAGCTAGTGACGCATACGTGACGTGAGGAGAGGGGAGCATTACG";
     SeqIndex idx(seq);
