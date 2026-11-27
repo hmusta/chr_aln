@@ -83,7 +83,9 @@ std::pair<std::vector<double>, double> generate_mismatch_scores(const ScoreModel
         &](long double x) { return lvarphi(lsub_rate, lsub_rate_c, x, min_len); },
         0.0L, 1.0L
     );
-    assert(lvarphi(lsub_rate, lsub_rate_c, xstar, min_len) <= etol);
+    // bisect() returns a point within etol of the root, and the slope of lvarphi is at
+    // most min_len / x, so this is how far from zero it can be there
+    assert(std::abs(lvarphi(lsub_rate, lsub_rate_c, xstar, min_len)) <= etol * min_len / xstar);
 
     long double lxstar = std::log(xstar);
     std::cerr << "x_star: " << xstar << " log(x_star): " << lxstar << std::endl;
