@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <numbers>
 #include <numeric>
 #include <ostream>
@@ -260,6 +261,19 @@ extract_gap_seqs_switch(std::string_view target,
                            overlap);
 }
 
+// Finds the best co-linear chain of the anchors in ranges, which can have inversions if
+// chain_inversions is set.
+//
+// What an inversion scores is only known once it is closed, and it depends on the
+// forward anchor before the inversion and on the anchor that opened it. An anchor in an
+// inversion keeps the ways to get to it for each such pair, and inv_lookback limits
+// which of these pairs the inversion is extended and closed for at each of its anchors:
+// the pair with the best unclosed score, and the pairs of which both anchors are among
+// the inv_lookback anchors before that anchor, in the order in which the anchors are
+// chained. With 0, this is only the best pair. With the number of anchors, which is
+// what the default stands for, it is all pairs. This gives the best chain, but the run
+// time can then grow with the sixth power of the number of anchors. With anything
+// less, the chain can score lower
 std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_idx,
                                                    const SeqIndex &query_idx,
                                                    const SeqIndex &query_rc_idx,
@@ -269,8 +283,25 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
                                                    std::vector<Ranges>& ranges,
                                                    const ChainScoreModel &chain_score_model,
                                                    bool chain_inversions = false,
+                                                   size_t inv_lookback = std::numeric_limits<size_t>::max(),
                                                    size_t nthreads = 1,
                                                    bool show_progress = false);
+
+// The chainer that chain_ranges() replaced. It scores chains in the same way, but an
+// anchor in an inversion only keeps a fixed few of the ways to get to it, which are
+// picked before the forward anchor that closes the inversion is known. Its chain can
+// score lower than the one from chain_ranges() without a limit, and never higher
+std::pair<std::vector<Ranges>, ChainScore> chain_ranges_approx(const SeqIndex &target_idx,
+                                                          const SeqIndex &query_idx,
+                                                          const SeqIndex &query_rc_idx,
+                                                          std::string_view target,
+                                                          std::string_view query,
+                                                          std::string_view query_rc,
+                                                          std::vector<Ranges>& ranges,
+                                                          const ChainScoreModel &chain_score_model,
+                                                          bool chain_inversions = false,
+                                                          size_t nthreads = 1,
+                                                          bool show_progress = false);
 
 void reseed_large_gaps(const SeqIndex &target_idx,
                        const SeqIndex &query_idx,
@@ -284,6 +315,7 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                     //    SOffset max_gap = max_offset,
                        double exp_mismatch_frac_between_mum_bp = 0.01,
                        bool check_inversions = false,
+                       size_t inv_lookback = std::numeric_limits<size_t>::max(),
                        size_t nthreads = 1,
                        bool show_progress = false,
                        bool show_progress_per_chaining = false);
