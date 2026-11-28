@@ -1583,7 +1583,7 @@ void reseed_large_gaps(const SeqIndex &target_idx,
             std::cout << "Continue i: " << i << " in "
                       << ti+1 << "-" << ti + target_w.size() << "(" << target_w.size() << ")\t"
                       << qi+1 << "-" << qi + query_w.size() << "(" << query_w.size() << ")\t"
-                      << std::flush;
+                      << std::endl;
             std::vector<Ranges> mums;
             size_t num_fw_seeds = 0;
             size_t num_rc_seeds = 0;
@@ -1592,7 +1592,7 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                 num_rc_seeds += mum.qorientation;
                 mums.emplace_back(std::move(mum));
             }, seed_type);
-            std::cout << "Reseeding found "
+            std::cout << "\tReseeding found "
                     << num_fw_seeds << " fw seeds and "
                     << num_rc_seeds << " rc seeds"
                     << std::endl;
@@ -1612,6 +1612,7 @@ void reseed_large_gaps(const SeqIndex &target_idx,
             //     k,
             //     max_gap
             // );
+            std::cout << "\tChaining" << std::endl;
 
             auto [local_chain, local_chain_score] = chain_ranges(
                 target_idx, query_idx, query_rc_idx, target_w, query_w, query_rc_w, mums, local_chain_score_model,
@@ -1627,6 +1628,8 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                 std::cout << "Has large gap: " << has_large_gap(query_w, target_w) << "\n";
                 continue;
             }
+
+            std::cout << "\tDone!" << std::endl;
 
             assert(local_chain.size() > 2);
 
@@ -1757,8 +1760,14 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                 mums.emplace_back(std::move(mum));
             };
 
+            std::cout << "Switch i: " << i << " in "
+                      << ti_1+1 << "-" << ti_1 + tlen << "(" << tlen << ")\t"
+                      << qi_1+1 << "-" << qi_1 + qlen << "(" << qlen << ")" << std::endl;
+
+            std::cout << "\tfwd" << std::endl;
             call_seeds(query_w, query_rc_w, target_idx, target_w, k, push_mum, seed_type);
 
+            std::cout << "\trc" << std::endl;
             call_seeds(query_w, query_rc_w, target_idx, target_w, k, push_mum, seed_type,
                        0, query_w_1.size(),
                        0, query_rc_w_1.size(),
@@ -1780,6 +1789,7 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                 assert(query_w_j.end() <= query_rc_w.end());
                 assert(target_w.begin() <= target_w_j.begin());
                 assert(target_w_j.end() <= target_w.end());
+                std::cout << "\tSwitch internal j: " << j << std::endl;
                 call_seeds(query_w, query_rc_w, target_idx, target_w, k, push_mum, seed_type,
                            0, 0,
                            query_w_j.data() - query_rc_w.data(), query_w_j.data() - query_rc_w.data() + query_w_j.size(),
@@ -1792,6 +1802,7 @@ void reseed_large_gaps(const SeqIndex &target_idx,
             assert(query_w_2.end() <= query_rc_w.end());
             assert(target_w.begin() <= target_w_2.begin());
             assert(target_w_2.end() <= target_w.end());
+            std::cout << "\tSwitch end" << std::endl;
             call_seeds(query_w, query_rc_w, target_idx, target_w, k, push_mum, seed_type,
                        query_w.size() - query_rc_w_2.size(), query_w.size(),
                        query_rc_w.size() - query_w_2.size(), query_rc_w.size(),
@@ -1806,15 +1817,15 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                 num_rc_seeds += mum.qorientation;
             }
 
-            std::cout << "Switch i: " << i << " reseeding found "
+            std::cout << "\treseeding found "
                     << num_fw_seeds << " fw seeds and "
-                    << num_rc_seeds << " rc seeds in "
-                    << ti_1+1 << "-" << ti_1 + tlen << "(" << tlen << ")\t"
-                    << qi_1+1 << "-" << qi_1 + qlen << "(" << qlen << ")\n";
+                    << num_rc_seeds << " rc seeds in"
+                    << std::endl;
 
             if (mums.empty())
                 continue;
 
+            std::cout << "\tChaining" << std::endl;
             auto [local_chain, local_chain_score] = chain_ranges(
                 target_idx, query_idx, query_rc_idx, target_w, query_w, query_rc_w, mums, local_chain_score_model,
                 check_inversions,
@@ -1822,6 +1833,7 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                 std::min<size_t>(nthreads, mums.size() * (mums.size() - 1)),
                 show_progress_per_chaining
             );
+            std::cout << "\tDone!" << std::endl;
 
             if (local_chain.empty()) {
                 std::sort(mums.begin(), mums.end());
@@ -1871,7 +1883,7 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                 new_covered += local_chain[j].rend - std::max(local_chain[j].rbegin, local_chain[j - 1].rend);
             }
 
-            std::cout << "Switch i: [" << it_b - best_chain.begin() << ":" << it_e - best_chain.begin() << ") "
+            std::cout << "\tSwitch i: [" << it_b - best_chain.begin() << ":" << it_e - best_chain.begin() << ") "
                     << "(" << new_fw_seeds << " fwd and " << new_rc_seeds << " rc). "
                     << "rechaining locally: "
                     << prev_anchor_count << " -> " << new_anchor_count << " anchors. "
