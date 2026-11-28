@@ -9,4 +9,4 @@
 	url = https://github.com/hmusta/unialigner
 [submodule "mummer"]
 	path = mummer
-	url = https://github.com/mummer4/mummer
+	url = https://github.com/hmusta/mummer
