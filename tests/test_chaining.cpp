@@ -436,6 +436,114 @@ TEST(ChainingTest, ExtraForwardSeedDoesNotLowerScore) {
         << "with the short seed: " << ::testing::PrintToString(chain_extra);
 }
 
+// Two forward seeds and then an inversion with three reverse-complement seeds. The
+// first seed of the inversion keeps both forward seeds to open after: the earlier one
+// has the higher closed estimate and the later one the higher unclosed score. The
+// second seed of the inversion keeps only one extension, though, and the one of the
+// inversion opened after the earlier forward seed replaces the other one, since its
+// closed estimate is higher. Once the inversion is closed, the chain with the later
+// forward seed is the one that scores higher, so all of the seeds should be chained.
+TEST(ChainingTest, ForwardSeedBeforeInvIsChained) {
+    std::string target = "CTGCAGGAAGCACGCACTAAACCATGGCCGCCTAAGTAGGGCTGAAACTGTGTACGATGA"
+                         "TATGCTTATACTGTCCACCGGCGTCTCCCGCACCCATGTAAAGTCGAGCGCTGGTTGACC"
+                         "AGATGGTAAAGATATGAGTGGTAAACTGGCCTGCGCGAGTAGATGTGAATCTACTCGCGC"
+                         "AGGCCAGTTTACCACAAGCGTCATAAGGCTCCACTCGGTAGCTGGGTCGATAGGATGCCT"
+                         "TGACTTCGAAGT";
+    std::string query = "CTGCAGGAAGCACGCACTAAACCATGGCTAAGTAGGGCTGAAACTGTGTACGAAGATAGC"
+                        "CTTATGACGCTTGTGGTAAACTGGCCTGCGCGAGTAGATTCACAACTACTCGCGCAGGCC"
+                        "AGTTTACCACTCATATCTTTACCATCTGGTCAACCAGCGCTAGACTTTACATGGGTGCGG"
+                        "GAGACGCCGGTGGACAGTATAAGCATCCACTCGGTAGCTGGGTCGATAGGATGCCTTGAC"
+                        "TTCGAAGT";
+    std::string query_rc = reverse_complement(query);
+    SeqIndex target_idx(target);
+    SeqIndex query_idx(query);
+    SeqIndex query_rc_idx(query_rc);
+
+    std::vector<Ranges> ranges {
+        Ranges(0, 28, false, 0, 28, false),
+        Ranges(31, 57, false, 27, 53, false),
+        Ranges(61, 105, false, 162, 206, true),
+        Ranges(106, 162, false, 105, 161, true),
+        Ranges(163, 210, false, 57, 104, true),
+        Ranges(209, 252, false, 205, 248, false),
+    };
+
+    for (const auto &range : ranges) {
+        ASSERT_TRUE(range.check_equal(target, query, query_rc)) << range;
+    }
+
+    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 16);
+    bool check_inversions = true;
+
+    std::vector<Ranges> expected = ranges;
+    auto [chain, chain_score]
+            = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, check_inversions);
+
+    ASSERT_EQ(expected.size() + 2, chain.size()) << ::testing::PrintToString(chain);
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(expected[i], chain[i + 1]) << i;
+    }
+}
+
+// A forward seed, an inversion with five reverse-complement seeds, and a forward seed.
+// A seed in the inversion keeps two extensions, the one with the best closed estimate
+// and the one with the best unclosed score. At the fourth seed, there are extensions of
+// inversions opened at the first, at the second and at the third seed. The one opened
+// at the first seed is second by both scores, so it is not kept, but it is the one that
+// scores highest once the inversion is closed, so all of the seeds should be chained.
+TEST(ChainingTest, InvOpenedAtFirstSeedIsChained) {
+    std::string target = "ACACGACCCAAGGGGTGGTGGTCGAGAGGGAGCAGAAGGAGTGACACTTATGTAGCTTGT"
+                         "TTTTGCGCCATAGCCTCAGGGTACATTACGTCCTGTACCCGACAGAAGAGGAGACTCTTC"
+                         "TGTCGGGTACAGGACGTAATGTACCCTGAGGCTAGAATTGTACGCGTATCCCAGCCAAAT"
+                         "GGCCACTGCATATTCTTTACGCCTTGAGGGGTACTCTTACATGAAGACTACCCCCGCTTG"
+                         "CTCACCAAAGTAGCCAGGTATACGATATTTGCGACTTTACGAATAACCACTAAGGTTCGT"
+                         "GTGTTGCAGCTGACCCAGTAACAGACCTACCTTGCATACAGACACAAGCGACAATTTAGA"
+                         "TAAATAACCTCCTGCGGTTACAGTAACCCTAGCCAGAATAGATCTCGTCATTCATTCATT"
+                         "CATTCATTCATTCATTCATTCATTCATTGGGGTCAGCTCGCCATTGGGGTAAAGGATGTT"
+                         "ACGAGGTTAGGCCACAGCACGCTTCCCCGAGCTGTAGAGAGATCTGTTTCAGCTGGACCT"
+                         "GGACCAGAA";
+    std::string query = "ACACGACCCAAGGGGTGATATCGTATACCTGGCTACTTTGGTGAGCAAGCGGGGGTAGTC"
+                        "TTCATATAAGAGTACCCCTCAAGGCGTAAAGAATATGCAGTGGCCATTTGGCTGGGATAC"
+                        "GCGTACAATACTAGCCTCAGGGTACATTACGTCCTGTACCCGACAGAAGAGTCTCCTCTT"
+                        "CTGTCGGGTACAGGAAGTAATGTACCCTGAGGCTATGGCGAAAAAACAAGCTATCGCATA"
+                        "AGTGTAACTCCTTCTGCTCCCTCTCGACCACAATGACGAGATCTATTCTGGCTAGGGTTA"
+                        "CTGTAACCGCAGGAGGTTATTTATCTACATTGTCGCTTGTGTCTGTATGCAAGGTAGGTC"
+                        "TGTTACTGGGTCAGCTGCACCACACGAACCTTAGTGGTTATTCGTAAAGTCGCACTTTAC"
+                        "CCCAATGGCGAGCTGACCCCAATGAATGAATGAATGAATGAAAATGAATGAATGGGATGT"
+                        "TACGAGGTTAGGCCACAGCACGCTTCCCCGAGCTGTAGAGAGATCTGTTTCAGCTGGACC"
+                        "TGGACCAGAA";
+    std::string query_rc = reverse_complement(query);
+    SeqIndex target_idx(target);
+    SeqIndex query_idx(query);
+    SeqIndex query_rc_idx(query_rc);
+
+    std::vector<Ranges> ranges {
+        Ranges(0, 17, false, 0, 17, false),
+        Ranges(17, 42, false, 246, 271, true),
+        Ranges(65, 89, false, 196, 220, true),
+        Ranges(90, 155, false, 130, 195, true),
+        Ranges(156, 219, false, 66, 129, true),
+        Ranges(220, 268, false, 17, 65, true),
+        Ranges(473, 549, false, 474, 550, false),
+    };
+
+    for (const auto &range : ranges) {
+        ASSERT_TRUE(range.check_equal(target, query, query_rc)) << range;
+    }
+
+    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 16);
+    bool check_inversions = true;
+
+    std::vector<Ranges> expected = ranges;
+    auto [chain, chain_score]
+            = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, check_inversions);
+
+    ASSERT_EQ(expected.size() + 2, chain.size()) << ::testing::PrintToString(chain);
+    for (size_t i = 0; i < expected.size(); ++i) {
+        EXPECT_EQ(expected[i], chain[i + 1]) << i;
+    }
+}
+
 // The chain only has the first of the two reverse-complement seeds of an inversion, so
 // reseeding the gap after it has to add the second one.
 TEST(ChainingTest, ReseedTwoSeedInv) {

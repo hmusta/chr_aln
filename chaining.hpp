@@ -55,14 +55,14 @@ struct ChainTableElem {
     static constexpr size_t npos = std::numeric_limits<size_t>::max() / 2;
     using It = typename std::vector<Ranges>::const_iterator;
 
-    ChainTableElem(ChainScore cs, ChainScore csi, ChainScore csie, It i,
+    ChainTableElem(ChainScore cs, ChainScore cse, ChainScore csi, ChainScore csie, It i,
                    size_t l = ChainTableElem::npos,
                    size_t li = ChainTableElem::npos,
                    size_t lie = ChainTableElem::npos,
                    size_t si = ChainTableElem::npos,
                    LastOp lo = LastOp::CLIPPED,
                    LastOp loi = LastOp::CLIPPED)
-        : chain_score(cs), chain_score_inv(csi), chain_score_inv_ext(csie), it(i),
+        : chain_score(cs), chain_score_ext(cse), chain_score_inv(csi), chain_score_inv_ext(csie), it(i),
           last(l), last_inv(li), last_inv_ext(lie), start_inv(si),
           last_op(lo), last_op_inv(loi) { assert_valid(); }
 
@@ -70,13 +70,21 @@ struct ChainTableElem {
         assert((last == npos) == (last_op == LastOp::CLIPPED));
         assert((last_inv == npos) == (last_op_inv == LastOp::CLIPPED));
         assert((last_inv_ext == npos) == (start_inv == npos));
+        assert((last_inv_ext == npos) == (prev_inv == npos));
+        assert((last_ext == npos) == (start_ext == npos));
+        assert((last_ext == npos) == (prev_ext == npos));
         assert(last == npos || last_op == LastOp::MATCH || last_op == LastOp::INVERTED);
         assert(last_inv == npos || last_op_inv == LastOp::MATCH);
     }
 
     // the best score of a chain that ends at this anchor. If the anchor is in an
-    // inversion, this is the score with the inversion closed after it
+    // inversion, this is an estimate of the score with the inversion closed after it,
+    // and the best one over opening the inversion at this anchor and extending it to it
     ChainScore chain_score;
+
+    // the best closed estimate if the last operation was an inversion extension. The
+    // unclosed score of that extension is not stored, since it can be found from this
+    ChainScore chain_score_ext;
 
     // the unclosed score of an anchor in an inversion, i.e., the score before the
     // inversion is closed, if the last operation was an inversion open
@@ -87,15 +95,27 @@ struct ChainTableElem {
 
     It it;
 
+    // the anchor before this one in the chain that chain_score is from. For an anchor
+    // in an inversion, this is always a forward anchor that the inversion can be opened
+    // after, the one with the best closed estimate
     size_t last;
 
-    // the forward anchor that this anchor opened an inversion after
+    // for an anchor in an inversion, the forward anchor that the inversion can be
+    // opened after with the best unclosed score. For a forward anchor that closes an
+    // inversion, the forward anchor before that inversion
     size_t last_inv;
 
-    // the anchor that this anchor extended an inversion from, and the anchor that
-    // opened that inversion
+    // for an anchor that extended an inversion, the extension with the best closed
+    // estimate: the anchor that it was extended from, the anchor that opened the
+    // inversion, and the forward anchor before the inversion
+    size_t last_ext = npos;
+    size_t start_ext = npos;
+    size_t prev_ext = npos;
+
+    // the same for the extension with the best unclosed score
     size_t last_inv_ext;
     size_t start_inv;
+    size_t prev_inv = npos;
 
     // for a forward anchor that closes an inversion, this is MATCH if the last anchor
     // of the inversion opened it and INVERTED if that anchor extended it
@@ -104,6 +124,15 @@ struct ChainTableElem {
     // TODO: remove this. It is MATCH exactly when last_inv is set, so it carries no
     // information of its own
     LastOp last_op_inv;
+
+    // an anchor that extended an inversion has two extensions, and these tell which one
+    // of them was continued: the one with the best unclosed score if true, the one with
+    // the best closed estimate if false. They are for the extension of last that a
+    // forward anchor closed, and for the extensions of last_ext and last_inv_ext that
+    // this anchor extended
+    bool last_from_inv = false;
+    bool last_ext_from_inv = false;
+    bool last_inv_ext_from_inv = false;
 };
 
 inline bool operator<(const ChainTableElem &a, const ChainTableElem &b) {
