@@ -1122,6 +1122,10 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                                         query_w.size());
             assert(is_reverse_complement(query_w, query_rc_w));
 
+            std::cout << "Continue i: " << i << " in "
+                      << ti+1 << "-" << ti + target_w.size() << "(" << target_w.size() << ")\t"
+                      << qi+1 << "-" << qi + query_w.size() << "(" << query_w.size() << ")\t"
+                      << std::flush;
             std::vector<Ranges> mums;
             size_t num_fw_seeds = 0;
             size_t num_rc_seeds = 0;
@@ -1130,12 +1134,9 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                 num_rc_seeds += mum.qorientation;
                 mums.emplace_back(std::move(mum));
             }, seed_type);
-            std::cout << "Continue i: " << i
-                    << " reseeding found "
+            std::cout << "Reseeding found "
                     << num_fw_seeds << " fw seeds and "
-                    << num_rc_seeds << " rc seeds in "
-                    << ti+1 << "-" << ti + target_w.size() << "(" << target_w.size() << ")\t"
-                    << qi+1 << "-" << qi + query_w.size() << "(" << query_w.size() << ")"
+                    << num_rc_seeds << " rc seeds"
                     << std::endl;
 
             if (mums.empty())
