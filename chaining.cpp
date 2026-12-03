@@ -2,8 +2,6 @@
 
 #include "repeat_aligner.hpp"
 
-#include <map>
-
 struct Mass {
     long double pmf;
     long double cmf;
@@ -327,21 +325,17 @@ void print_chain(std::ostream &out,
     }
 }
 
-// The chain is found with chain_lookback() below, unless approx is set
-static std::pair<std::vector<Ranges>, ChainScore>
-chain_ranges_impl(const SeqIndex &target_idx,
-                  const SeqIndex &query_idx,
-                  const SeqIndex &query_rc_idx,
-                  std::string_view target,
-                  std::string_view query,
-                  std::string_view query_rc,
-                  std::vector<Ranges>& ranges,
-                  const ChainScoreModel &chain_score_model,
-                  bool chain_inversions,
-                  size_t nthreads,
-                  bool show_progress,
-                  bool approx,
-                  size_t inv_lookback) {
+std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_idx,
+                                                   const SeqIndex &query_idx,
+                                                   const SeqIndex &query_rc_idx,
+                                                   std::string_view target,
+                                                   std::string_view query,
+                                                   std::string_view query_rc,
+                                                   std::vector<Ranges>& ranges,
+                                                   const ChainScoreModel &chain_score_model,
+                                                   bool chain_inversions,
+                                                   size_t nthreads,
+                                                   bool show_progress) {
     std::ignore = query_rc_idx;
     if (ranges.empty())
         return std::make_pair(ranges, 0);
@@ -503,12 +497,6 @@ chain_ranges_impl(const SeqIndex &target_idx,
         size_t prev = ChainTableElem::npos;
         ChainScore unclosed = 0;
         bool ext_inv = false;
-
-        // for a hop that closes an inversion of more than one anchor, the anchor after
-        // start and the anchor before i in that inversion. If these are not given, they
-        // are found by following ext_inv through the table
-        size_t start_succ = ChainTableElem::npos;
-        size_t end_pred = ChainTableElem::npos;
 
         // whether j can follow i at all, the score of the chain up to j (the unclosed one
         // if j extends an inversion), and the closed estimate if j extends an inversion
@@ -880,37 +868,27 @@ chain_ranges_impl(const SeqIndex &target_idx,
                         return 0;
 
                     // these next checks ensure that begin and end coordinates advance after trimming
-                    size_t i_start_succ = i_end;
-                    if (hop && hop->start_succ != ChainTableElem::npos) {
-                        assert(hop->end_pred != ChainTableElem::npos);
-                        i_start_succ = dp_table[hop->start_succ].it - ranges.begin();
-                        i_end_pred = dp_table[hop->end_pred].it - ranges.begin();
-                    } else {
-                        // compute a backtrace to get the indices from i_start to i_end
-                        std::vector<size_t> bt;
-                        size_t dp_i_cur = i;
-                        bool cur_inv = ext_inv_a;
-                        size_t i_cur = dp_table[dp_i_cur].it - ranges.begin();
-                        assert(i_cur == i_end);
-                        while (i_cur != i_start) {
-                            const auto &cur = dp_table[dp_i_cur];
-                            dp_i_cur = cur_inv ? cur.last_inv_ext : cur.last_ext;
-                            cur_inv = cur_inv ? cur.last_inv_ext_from_inv : cur.last_ext_from_inv;
-                            assert(dp_i_cur < dp_table.size());
+                    // compute a backtrace to get the indices from i_start to i_end
+                    std::vector<size_t> bt;
+                    size_t dp_i_cur = i;
+                    bool cur_inv = ext_inv_a;
+                    size_t i_cur = dp_table[dp_i_cur].it - ranges.begin();
+                    assert(i_cur == i_end);
+                    while (i_cur != i_start) {
+                        const auto &cur = dp_table[dp_i_cur];
+                        dp_i_cur = cur_inv ? cur.last_inv_ext : cur.last_ext;
+                        cur_inv = cur_inv ? cur.last_inv_ext_from_inv : cur.last_ext_from_inv;
+                        assert(dp_i_cur < dp_table.size());
 
-                            i_cur = dp_table[dp_i_cur].it - ranges.begin();
-                            assert(i_cur < ranges.size());
+                        i_cur = dp_table[dp_i_cur].it - ranges.begin();
+                        assert(i_cur < ranges.size());
 
-                            if (i_cur != i_start)
-                                bt.emplace_back(i_cur);
-                        }
-
-                        if (!bt.empty()) {
-                            i_start_succ = bt.back();
-                            i_end_pred = bt.front();
-                        }
+                        if (i_cur != i_start)
+                            bt.emplace_back(i_cur);
                     }
 
+                    size_t i_start_succ = bt.empty() ? i_end : bt.back();
+                    i_end_pred = bt.empty() ? i_start : bt.front();
                     if (ranges[i_start].rbegin + static_cast<SOffset>(start_prefix_trim) >= ranges[i_start_succ].rbegin)
                         return 0;
 
@@ -1060,247 +1038,6 @@ chain_ranges_impl(const SeqIndex &target_idx,
         return updated;
     };
 
-    // Removes the endpoints from ranges again and puts the chain, which was collected
-    // from its last anchor to its first, in order
-    auto finish = [&ranges](std::vector<Ranges> &&chain, ChainScore score) {
-        assert(ranges.size() > 2);
-        ranges.erase(ranges.end() - 2, ranges.end());
-
-        if (std::all_of(chain.begin(), chain.end(), [](const auto& a) { return a.size() == 0; }))
-            return std::pair<std::vector<Ranges>, ChainScore>{};
-
-        assert(chain.size() > 2);
-
-        std::reverse(chain.begin(), chain.end());
-
-        return std::make_pair(std::move(chain), score);
-    };
-
-    // What an inversion scores when it is closed depends on the forward anchor prev
-    // before it, on its first two anchors start and start_succ, on its last two anchors
-    // and on the forward anchor after it, so no way to get to an anchor in an inversion
-    // can be dropped before that last anchor is known without risking the best chain.
-    // Here each anchor in an inversion keeps all of them, one for every prev, start and
-    // start_succ that it can be reached with, and the inversion is extended and closed
-    // from each. Every hop is scored by update().
-    //
-    // inv_lookback limits this. An anchor in an inversion is then only extended and
-    // closed for the (prev, start) pair with its best unclosed score, and for the pairs
-    // of which prev, and so also start, is among the inv_lookback anchors before it in
-    // the table. With the number of anchors, this is all pairs
-    auto chain_lookback = [&](size_t inv_lookback) {
-        const size_t npos = ChainTableElem::npos;
-        const size_t size = dp_table.size();
-        const size_t num_threads = std::max<size_t>(nthreads, 1);
-        auto is_inv = [&](size_t i) { return dp_table[i].it->qorientation; };
-
-        // The best chain up to each forward anchor has its score in the chain_score of
-        // that anchor, and this has what is before the anchor in that chain: the
-        // anchors of an inversion from its last one to its first one, if there is an
-        // inversion right before it, and then the forward anchor last
-        struct Pred {
-            size_t last = npos;
-            std::vector<size_t> inv;
-        };
-        std::vector<Pred> preds(size);
-
-        // A way to get to an anchor in an inversion, for one prev, start and start_succ.
-        // froms has the anchors of the inversion that this anchor can be extended from,
-        // each with the unclosed score that this gives, and last is the one with the
-        // best unclosed score. Extending the inversion further only depends on that
-        // best score, but closing it also depends on the anchor before, so all are kept.
-        // For start itself, start_succ and the anchor before are npos
-        struct State {
-            std::vector<std::pair<size_t, ChainScore>> froms;
-            ChainScore unclosed = ScoreModel::ninf_s;
-            size_t last = npos;
-        };
-
-        // prev, start, start_succ
-        using Key = std::tuple<size_t, size_t, size_t>;
-        std::vector<std::map<Key, State>> states(size);
-
-        ProgressBar progress_bar(size * (size - 1) / 2, "Chaining", std::cerr, !show_progress);
-
-        // All anchors that i can be reached from are before it in the table, so its
-        // score, or its states, are final when it is its turn here. A hop from i to j
-        // only changes what is kept for j, so the hops from i can be done in parallel
-        for (size_t i = 0; i < size; ++i) {
-            progress_bar += size - (i + 1);
-
-            if (!is_inv(i)) {
-                if (dp_table[i].chain_score <= ScoreModel::ninf_s)
-                    continue;
-
-                #pragma omp parallel for num_threads(num_threads)
-                for (size_t j = i + 1; j < size; ++j) {
-                    Hop hop;
-                    update(i, j, ScoreModel::ninf_s, &hop);
-                    if (!hop.valid)
-                        continue;
-
-                    if (!is_inv(j)) {
-                        if (hop.score > dp_table[j].chain_score) {
-                            dp_table[j].chain_score = hop.score;
-                            preds[j].last = i;
-                            preds[j].inv.clear();
-                        }
-
-                        continue;
-                    }
-
-                    // j opens an inversion after i
-                    State &state = states[j][Key(i, j, npos)];
-                    state.unclosed = dp_table[i].chain_score
-                            + get_inv_score.operator()<true>(dp_table[j].it->qbegin,
-                                                             dp_table[j].it->qend);
-                    state.froms.emplace_back(npos, state.unclosed);
-                }
-
-                continue;
-            }
-
-            // the pair with the best unclosed score is always kept
-            size_t best_prev = npos;
-            size_t best_start = npos;
-            ChainScore best_unclosed = ScoreModel::ninf_s;
-            for (const auto &[key, state] : states[i]) {
-                if (state.unclosed > best_unclosed) {
-                    best_unclosed = state.unclosed;
-                    best_prev = std::get<0>(key);
-                    best_start = std::get<1>(key);
-                }
-            }
-
-            std::vector<const std::pair<const Key, State>*> kept;
-            for (const auto &entry : states[i]) {
-                const auto &[prev, start, start_succ] = entry.first;
-                assert(prev < start && start <= i);
-                if ((prev == best_prev && start == best_start) || i - prev <= inv_lookback)
-                    kept.emplace_back(&entry);
-            }
-
-            if (kept.empty())
-                continue;
-
-            #pragma omp parallel for num_threads(num_threads)
-            for (size_t j = i + 1; j < size; ++j) {
-                for (const auto *entry : kept) {
-                    const auto &[key, state] = *entry;
-                    const auto &[prev, start, start_succ] = key;
-
-                    if (is_inv(j)) {
-                        // extend the inversion
-                        Hop hop;
-                        hop.start = start;
-                        hop.prev = prev;
-                        hop.unclosed = state.unclosed;
-                        update(i, j, ScoreModel::ninf_s, &hop);
-                        if (!hop.valid)
-                            continue;
-
-                        State &next_state = states[j][Key(prev, start, i == start ? j : start_succ)];
-                        next_state.froms.emplace_back(i, hop.score);
-                        if (hop.score > next_state.unclosed) {
-                            next_state.unclosed = hop.score;
-                            next_state.last = i;
-                        }
-
-                        continue;
-                    }
-
-                    // close the inversion after i, for each anchor that can be before i in it
-                    for (const auto &[from, unclosed] : state.froms) {
-                        Hop hop;
-                        hop.start = start;
-                        hop.prev = prev;
-                        hop.unclosed = unclosed;
-                        hop.start_succ = start_succ;
-                        hop.end_pred = from;
-                        update(i, j, ScoreModel::ninf_s, &hop);
-                        if (!hop.valid || hop.score <= dp_table[j].chain_score)
-                            continue;
-
-                        dp_table[j].chain_score = hop.score;
-                        preds[j].last = prev;
-
-                        auto &inv = preds[j].inv;
-                        inv.assign(1, i);
-                        if (i != start) {
-                            // the anchors between start and i are all reached with the
-                            // same prev, start and start_succ
-                            for (size_t k = from; k != start; k = states[k].at(key).last) {
-                                inv.emplace_back(k);
-                            }
-
-                            inv.emplace_back(start);
-                        }
-                    }
-                }
-            }
-        }
-
-        std::vector<Ranges> chain;
-        ChainScore score = dp_table.back().chain_score;
-        if (score > ScoreModel::ninf_s) {
-            for (size_t i = size - 1; i != npos; i = preds[i].last) {
-                chain.emplace_back(*dp_table[i].it);
-                for (size_t i_inv : preds[i].inv) {
-                    chain.emplace_back(*dp_table[i_inv].it);
-                }
-
-#ifndef NDEBUG
-                // score the hops to this anchor again, along the anchors that are
-                // reported. This has to give the score that the search found for it
-                const auto &[last, inv] = preds[i];
-                if (last == npos)
-                    continue;
-
-                Hop hop;
-                if (inv.empty()) {
-                    update(last, i, ScoreModel::ninf_s, &hop);
-                } else {
-                    hop.start = inv.back();
-                    hop.prev = last;
-
-                    Hop open_hop;
-                    update(last, hop.start, ScoreModel::ninf_s, &open_hop);
-                    assert(open_hop.valid);
-
-                    hop.unclosed = dp_table[last].chain_score
-                            + get_inv_score.operator()<true>(dp_table[hop.start].it->qbegin,
-                                                             dp_table[hop.start].it->qend);
-                    for (size_t k = inv.size() - 1; k > 0; --k) {
-                        hop.valid = false;
-                        update(inv[k], inv[k - 1], ScoreModel::ninf_s, &hop);
-                        assert(hop.valid);
-                        hop.unclosed = hop.score;
-                    }
-
-                    if (inv.size() > 1) {
-                        hop.start_succ = inv[inv.size() - 2];
-                        hop.end_pred = inv[1];
-                    }
-
-                    hop.valid = false;
-                    update(inv.front(), i, ScoreModel::ninf_s, &hop);
-                }
-
-                assert(hop.valid);
-                assert(std::abs(hop.score - dp_table[i].chain_score)
-                        <= 1e-6L * std::max({ 1.0L, std::abs(hop.score), std::abs(dp_table[i].chain_score) }));
-#endif
-            }
-        }
-
-        return std::make_pair(std::move(chain), score);
-    };
-
-    if (!approx) {
-        auto [chain, score] = chain_lookback(inv_lookback);
-        return finish(std::move(chain), score);
-    }
-
     ProgressBar progress_bar(dp_table.size() * (dp_table.size() - 1) / 2,
                              "Chaining", std::cerr, !show_progress);
     for (size_t i = 0; i < dp_table.size(); ++i) {
@@ -1419,44 +1156,17 @@ chain_ranges_impl(const SeqIndex &target_idx,
         }
     }
 
-    return finish(std::move(ret_val), best_score);
-}
+    assert(ranges.size() > 2);
+    ranges.erase(ranges.end() - 2, ranges.end());
 
-std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_idx,
-                                                   const SeqIndex &query_idx,
-                                                   const SeqIndex &query_rc_idx,
-                                                   std::string_view target,
-                                                   std::string_view query,
-                                                   std::string_view query_rc,
-                                                   std::vector<Ranges>& ranges,
-                                                   const ChainScoreModel &chain_score_model,
-                                                   bool chain_inversions,
-                                                   size_t inv_lookback,
-                                                   size_t nthreads,
-                                                   bool show_progress) {
-    // all anchors are among this many anchors before any other one
-    if (inv_lookback == std::numeric_limits<size_t>::max())
-        inv_lookback = ranges.size();
+    if (std::all_of(ret_val.begin(), ret_val.end(), [](const auto& a) { return a.size() == 0; }))
+        return {};
 
-    return chain_ranges_impl(target_idx, query_idx, query_rc_idx, target, query, query_rc,
-                             ranges, chain_score_model, chain_inversions, nthreads,
-                             show_progress, false, inv_lookback);
-}
+    assert(ret_val.size() > 2);
 
-std::pair<std::vector<Ranges>, ChainScore> chain_ranges_approx(const SeqIndex &target_idx,
-                                                          const SeqIndex &query_idx,
-                                                          const SeqIndex &query_rc_idx,
-                                                          std::string_view target,
-                                                          std::string_view query,
-                                                          std::string_view query_rc,
-                                                          std::vector<Ranges>& ranges,
-                                                          const ChainScoreModel &chain_score_model,
-                                                          bool chain_inversions,
-                                                          size_t nthreads,
-                                                          bool show_progress) {
-    return chain_ranges_impl(target_idx, query_idx, query_rc_idx, target, query, query_rc,
-                             ranges, chain_score_model, chain_inversions, nthreads,
-                             show_progress, true, 0);
+    std::reverse(ret_val.begin(), ret_val.end());
+
+    return std::make_pair(std::move(ret_val), best_score);
 }
 
 std::tuple<bool, std::string_view, std::string_view, SOffset, SOffset, SOffset, SOffset>
@@ -1536,7 +1246,6 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                     //    SOffset max_gap,
                        double exp_mismatch_frac_between_mum_bp,
                        bool check_inversions,
-                       size_t inv_lookback,
                        size_t nthreads,
                        bool show_progress,
                        bool show_progress_per_chaining) {
@@ -1617,7 +1326,6 @@ void reseed_large_gaps(const SeqIndex &target_idx,
             auto [local_chain, local_chain_score] = chain_ranges(
                 target_idx, query_idx, query_rc_idx, target_w, query_w, query_rc_w, mums, local_chain_score_model,
                 check_inversions,
-                inv_lookback,
                 std::min<size_t>(nthreads, mums.size() * (mums.size() - 1)),
                 show_progress_per_chaining
             );
@@ -1829,7 +1537,6 @@ void reseed_large_gaps(const SeqIndex &target_idx,
             auto [local_chain, local_chain_score] = chain_ranges(
                 target_idx, query_idx, query_rc_idx, target_w, query_w, query_rc_w, mums, local_chain_score_model,
                 check_inversions,
-                inv_lookback,
                 std::min<size_t>(nthreads, mums.size() * (mums.size() - 1)),
                 show_progress_per_chaining
             );

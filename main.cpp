@@ -112,10 +112,6 @@ int main(int argc, char** argv) {
     assert(argc > 5);
     bool check_inversions = std::atoi(argv[5]);
 
-    // how many anchors back the chainer looks for the forward anchor before an
-    // inversion, from each anchor in that inversion
-    size_t inv_lookback = 64;
-
     assert(argc > 6);
     std::string chain_out(argv[6]);
 
@@ -192,7 +188,7 @@ int main(int argc, char** argv) {
     std::cout << "Chaining " << mummer_ranges.size() << " MUMs\n";
     auto [best_chain, chain_score]
             = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, mummer_ranges, chain_score_model,
-                           check_inversions, inv_lookback, nthreads_chaining,
+                           check_inversions, nthreads_chaining,
                            true /* show_progress */);
 
     if (check_rc) {
@@ -200,7 +196,7 @@ int main(int argc, char** argv) {
         std::cout << "Chaining " << rc_mummer_ranges.size() << " rev-comp MUMs\n";
         auto [best_chain_rc, chain_score_rc]
                 = chain_ranges(target_idx, query_rc_idx, query_idx, target, query_rc, query, rc_mummer_ranges, chain_score_model,
-                               check_inversions, inv_lookback, nthreads_chaining,
+                               check_inversions, nthreads_chaining,
                                true /* show_progress */);
 
         if (best_chain_rc.size() && chain_score_rc > chain_score) {
@@ -243,7 +239,7 @@ int main(int argc, char** argv) {
                       check_if_reseed_heuristics,
                     //   max_gap,
                       exp_mismatch_frac_between_mum_bp,
-                      check_inversions, inv_lookback, nthreads_chaining,
+                      check_inversions, nthreads_chaining,
                       true /* show_progress */,
                       false /* show_progress_per_chaining */);
 

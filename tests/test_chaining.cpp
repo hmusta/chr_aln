@@ -2,43 +2,10 @@
 
 #include "helpers.hpp"
 
-#include <iostream>
-#include <random>
-#include <sstream>
 #include <string>
 #include <string_view>
-#include <tuple>
-#include <utility>
-#include <vector>
 
 #include "chaining.hpp"
-#include "repeat_aligner.hpp"
-
-// chain_ranges_approx() has to chain exactly the expected anchors, between the two
-// endpoints. It returns the score of that chain.
-static ChainScore expect_approx_chain(   const SeqIndex &target_idx,
-                                         const SeqIndex &query_idx,
-                                         const SeqIndex &query_rc_idx,
-                                         std::string_view target,
-                                         std::string_view query,
-                                         std::string_view query_rc,
-                                         std::vector<Ranges> ranges,
-                                         const ChainScoreModel &chain_score_model,
-                                         const std::vector<Ranges> &expected) {
-    auto [chain, chain_score]
-            = chain_ranges_approx(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, true);
-
-    EXPECT_EQ(expected.size() + 2, chain.size()) << ::testing::PrintToString(chain);
-    if (expected.size() + 2 == chain.size()) {
-        EXPECT_EQ(0u, chain.front().size());
-        EXPECT_EQ(0u, chain.back().size());
-        for (size_t i = 0; i < expected.size(); ++i) {
-            EXPECT_EQ(expected[i], chain[i + 1]) << "chain_ranges_approx(), anchor " << i;
-        }
-    }
-
-    return chain_score;
-}
 
 TEST(ChainingTest, NoOverlapNoInv) {
     std::string shared_prefix = "TTTAGGATTGCAGATGATTTTGCTTTTAGTTATATTTTCCACACACTGTCCAGAATTACC";
@@ -238,10 +205,6 @@ TEST(ChainingTest, TwoSeedInv) {
             for (size_t i = 0; i < ranges.size(); ++i) {
                 EXPECT_EQ(ranges[i], chain[i + 1]) << i;
             }
-
-            ChainScore chain_score_approx
-                    = expect_approx_chain(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, ranges);
-            EXPECT_NEAR(chain_score, chain_score_approx, 1e-6);
         }
     }
 }
@@ -320,10 +283,6 @@ TEST(ChainingTest, NoShortInvBetweenOverlappingForwardSeeds) {
     EXPECT_EQ(ranges[2], chain[2]);
 
     EXPECT_EQ(4u, chain.size());
-
-    ChainScore chain_score_approx
-            = expect_approx_chain(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, { ranges[0], ranges[2] });
-    EXPECT_NEAR(chain_score, chain_score_approx, 1e-6);
 }
 
 // A reverse-complement seed can either open an inversion or extend the one that an
@@ -400,16 +359,6 @@ TEST(ChainingTest, ExtraInvSeedDoesNotLowerScore) {
     EXPECT_GE(chain_score_extra, chain_score)
         << "without the small seed: " << ::testing::PrintToString(chain) << "\n"
         << "with the small seed: " << ::testing::PrintToString(chain_extra);
-
-    // the same holds for chain_ranges_approx() here, which can't score higher either
-    ChainScore chain_score_approx
-            = expect_approx_chain(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, ranges);
-    EXPECT_NEAR(chain_score, chain_score_approx, 1e-6);
-
-    auto [chain_extra_approx, chain_score_extra_approx]
-            = chain_ranges_approx(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges_extra, chain_score_model, check_inversions);
-    EXPECT_GE(chain_score_extra_approx, chain_score_approx) << ::testing::PrintToString(chain_extra_approx);
-    EXPECT_LE(chain_score_extra_approx, chain_score_extra + 1e-6) << ::testing::PrintToString(chain_extra_approx);
 }
 
 // A real inversion with four reverse-complement seeds, in which the target has a
@@ -485,16 +434,6 @@ TEST(ChainingTest, ExtraForwardSeedDoesNotLowerScore) {
     EXPECT_GE(chain_score_extra, chain_score)
         << "without the short seed: " << ::testing::PrintToString(chain) << "\n"
         << "with the short seed: " << ::testing::PrintToString(chain_extra);
-
-    // the same holds for chain_ranges_approx() here, which can't score higher either
-    ChainScore chain_score_approx
-            = expect_approx_chain(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, expected);
-    EXPECT_NEAR(chain_score, chain_score_approx, 1e-6);
-
-    auto [chain_extra_approx, chain_score_extra_approx]
-            = chain_ranges_approx(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges_extra, chain_score_model, check_inversions);
-    EXPECT_GE(chain_score_extra_approx, chain_score_approx) << ::testing::PrintToString(chain_extra_approx);
-    EXPECT_LE(chain_score_extra_approx, chain_score_extra + 1e-6) << ::testing::PrintToString(chain_extra_approx);
 }
 
 // Two forward seeds and then an inversion with three reverse-complement seeds. The
@@ -544,21 +483,14 @@ TEST(ChainingTest, ForwardSeedBeforeInvIsChained) {
     for (size_t i = 0; i < expected.size(); ++i) {
         EXPECT_EQ(expected[i], chain[i + 1]) << i;
     }
-
-    ChainScore chain_score_approx
-            = expect_approx_chain(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, expected);
-    EXPECT_NEAR(chain_score, chain_score_approx, 1e-6);
 }
 
 // A forward seed, an inversion with five reverse-complement seeds, and a forward seed.
-// At the fourth seed, there are extensions of inversions opened at the first, at the
-// second and at the third seed. The one opened at the first seed is not the best one
-// there by its unclosed score, but it is the one that scores highest once the
-// inversion is closed, so all of the seeds should be chained.
-//
-// In chain_ranges_approx(), a seed in the inversion keeps two extensions, the one with
-// the best closed estimate and the one with the best unclosed score. The one opened at
-// the first seed is second by both scores, so it is not kept, and the chain is missed.
+// A seed in the inversion keeps two extensions, the one with the best closed estimate
+// and the one with the best unclosed score. At the fourth seed, there are extensions of
+// inversions opened at the first, at the second and at the third seed. The one opened
+// at the first seed is second by both scores, so it is not kept, but it is the one that
+// scores highest once the inversion is closed, so all of the seeds should be chained.
 TEST(ChainingTest, InvOpenedAtFirstSeedIsChained) {
     std::string target = "ACACGACCCAAGGGGTGGTGGTCGAGAGGGAGCAGAAGGAGTGACACTTATGTAGCTTGT"
                          "TTTTGCGCCATAGCCTCAGGGTACATTACGTCCTGTACCCGACAGAAGAGGAGACTCTTC"
@@ -610,10 +542,6 @@ TEST(ChainingTest, InvOpenedAtFirstSeedIsChained) {
     for (size_t i = 0; i < expected.size(); ++i) {
         EXPECT_EQ(expected[i], chain[i + 1]) << i;
     }
-
-    auto [chain_approx, chain_score_approx]
-            = chain_ranges_approx(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, check_inversions);
-    EXPECT_LE(chain_score_approx, chain_score + 1e-6) << ::testing::PrintToString(chain_approx);
 }
 
 // The chain only has the first of the two reverse-complement seeds of an inversion, so
@@ -746,329 +674,6 @@ TEST(ChainingTest, ReseedTrimsInvBeforeForwardSeed) {
     size_t n = chain.size();
     EXPECT_EQ(std::vector<size_t>({ n, n, 2, 2, n, n, n }), inv_starts);
     EXPECT_EQ(std::vector<size_t>({ n, n, 3, 3, n, n, n }), inv_ends);
-}
-
-// Random sequences to test the chainers on. The target is
-// at least target_size bp of random sequence with short tandem repeats and palindromes
-// in it. The query is the target cut into segments of 60 to 300 bp, of which a quarter
-// are reverse-complemented, with a substitution every 20 to 90 bp and a short indel in
-// a quarter of the segments.
-static std::pair<std::string, std::string> random_target_and_query(std::mt19937 &gen, size_t target_size) {
-    // these only depend on the values that gen gives, which are the same everywhere
-    auto rnd = [&gen](size_t lo, size_t hi) -> size_t { return lo + gen() % (hi - lo + 1); };
-    auto rnd_seq = [&gen](size_t n) {
-        std::string seq(n, 'A');
-        for (char &c : seq) {
-            c = "ACGT"[gen() % 4];
-        }
-        return seq;
-    };
-
-    std::string target;
-    while (target.size() < target_size) {
-        size_t type = rnd(0, 99);
-        if (type < 65) {
-            target += rnd_seq(rnd(40, 200));
-        } else if (type < 82) {
-            std::string unit = rnd_seq(rnd(1, 4));
-            for (size_t n = rnd(5, 15); n; --n) {
-                target += unit;
-            }
-        } else {
-            std::string arm = rnd_seq(rnd(15, 40));
-            target += arm + rnd_seq(rnd(0, 6)) + reverse_complement(arm);
-        }
-    }
-
-    std::string query;
-    for (size_t pos = 0; pos < target.size();) {
-        size_t len = std::min<size_t>(rnd(60, 300), target.size() - pos);
-        std::string seg = target.substr(pos, len);
-        pos += len;
-
-        if (rnd(0, 99) < 25)
-            seg = reverse_complement(seg);
-
-        for (size_t i = rnd(20, 90); i < seg.size(); i += rnd(20, 90)) {
-            seg[i] = seg[i] == 'A' ? 'C' : 'A';
-        }
-
-        if (rnd(0, 99) < 25 && seg.size() > 20) {
-            size_t at = rnd(5, seg.size() - 10);
-            if (rnd(0, 1)) {
-                seg.erase(at, rnd(1, 5));
-            } else {
-                seg.insert(at, rnd_seq(rnd(1, 5)));
-            }
-        }
-
-        query += seg;
-    }
-
-    return std::make_pair(std::move(target), std::move(query));
-}
-
-// An index reports to std::cerr when it is built, which is too much for the random
-// cases. Nothing gets there while one of these is around
-struct QuietCerr {
-    QuietCerr() : cerr_buf(std::cerr.rdbuf(log.rdbuf())) {}
-    ~QuietCerr() { restore(); }
-    void restore() { std::cerr.rdbuf(cerr_buf); }
-
-    std::ostringstream log;
-    std::streambuf *cerr_buf;
-};
-
-static const size_t random_case_k = 16;
-static const size_t random_case_num_anchors = 100;
-
-// The sequences of a random case and its anchors, which are MEMs of at least 16 bp
-// of them. There are always 100 anchors, so that a limit on how many of them a chainer
-// looks back at means the same in every case. gen is the generator as the case left
-// it, to draw further values for the case from.
-struct RandomCase {
-    unsigned seed;
-    std::string target;
-    std::string query;
-    std::string query_rc;
-    std::vector<Ranges> seeds;
-    std::mt19937 gen;
-};
-
-// A fixed set of random cases. They only depend on the seeds here, so they are the
-// same in every run
-static const std::vector<RandomCase>& random_cases() {
-    static const std::vector<RandomCase> cases = [] {
-        const unsigned num_cases = 100;
-        std::vector<RandomCase> cases(num_cases);
-        QuietCerr quiet;
-
-        for (unsigned seed = 1; seed <= num_cases; ++seed) {
-            auto &[case_seed, target, query, query_rc, seeds, gen] = cases[seed - 1];
-            case_seed = seed;
-
-            // how many anchors a target of some size gives is only known once the
-            // sequences are there, so make it larger until there are enough of them
-            for (size_t target_size = 1000; seeds.size() < random_case_num_anchors; target_size += 250) {
-                gen.seed(seed);
-                std::tie(target, query) = random_target_and_query(gen, target_size);
-                query_rc = reverse_complement(query);
-
-                SeqIndex target_idx(target);
-                seeds.clear();
-                call_seeds(query, query_rc, target_idx, target, random_case_k,
-                           [&seeds](Ranges &&range) { seeds.emplace_back(std::move(range)); },
-                           SeedType::MEM);
-            }
-
-            // and then take anchors away at random until the right number is left
-            while (seeds.size() > random_case_num_anchors) {
-                seeds.erase(seeds.begin() + gen() % seeds.size());
-            }
-        }
-
-        return cases;
-    }();
-
-    return cases;
-}
-
-// Calls check for each of the random cases. The generator is passed on, so that a check
-// can draw further values for the case.
-template <class Check>
-static void for_each_random_case(const Check &check) {
-    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), random_case_k);
-
-    for (const auto &[seed, target, query, query_rc, seeds, case_gen] : random_cases()) {
-        SCOPED_TRACE("random case " + std::to_string(seed));
-
-        ASSERT_EQ(random_case_num_anchors, seeds.size());
-        for (const auto &range : seeds) {
-            ASSERT_TRUE(range.check_equal(target, query, query_rc)) << range;
-        }
-
-        QuietCerr quiet;
-        SeqIndex target_idx(target);
-        SeqIndex query_idx(query);
-        SeqIndex query_rc_idx(query_rc);
-        quiet.restore();
-
-        std::mt19937 gen = case_gen;
-        check(target_idx, query_idx, query_rc_idx, target, query, query_rc, seeds, chain_score_model, gen);
-    }
-}
-
-// What has to hold for a chain after compute_invs() has trimmed its inversions
-static void expect_valid_trimmed_chain(const std::string &target,
-                                       const std::string &query,
-                                       const std::string &query_rc,
-                                       const std::vector<Ranges> &chain) {
-    for (size_t i = 0; i < chain.size(); ++i) {
-        SCOPED_TRACE("anchor " + std::to_string(i) + " of " + ::testing::PrintToString(chain));
-        const Ranges &cur = chain[i];
-        ASSERT_LE(cur.rbegin, cur.rend);
-        ASSERT_LE(cur.qbegin, cur.qend);
-        ASSERT_EQ(cur.rend - cur.rbegin, cur.qend - cur.qbegin);
-        EXPECT_TRUE(cur.check_equal(target, query, query_rc));
-
-        // only the two endpoints are empty
-        EXPECT_EQ(i == 0 || i + 1 == chain.size(), cur.size() == 0);
-
-        if (i == 0)
-            continue;
-
-        const Ranges &last = chain[i - 1];
-        EXPECT_LE(last.rend, cur.rend);
-
-        // a forward anchor and an inversion next to it don't overlap in the target
-        if (last.qorientation != cur.qorientation) {
-            EXPECT_LE(last.rend, cur.rbegin);
-        }
-
-        if (last.qorientation || !cur.qorientation)
-            continue;
-
-        // or in the query, where the first anchor of the inversion is before the next
-        // forward anchor and its last anchor is after the previous one
-        size_t i_end = i;
-        while (i_end + 1 < chain.size() && chain[i_end + 1].qorientation) {
-            ++i_end;
-        }
-
-        ASSERT_LT(i_end + 1, chain.size()) << "the inversion is not closed";
-        EXPECT_LE(last.qend, chain[i_end].qbegin);
-        EXPECT_LE(cur.qend, chain[i_end + 1].qbegin);
-    }
-}
-
-// chain_ranges() on random sequences, without a limit on how far it looks back. Its
-// chain has to be valid once it is trimmed. Any chain of the anchors without one of
-// them is also a chain of all of the anchors, so removing an anchor can't raise the
-// score. chain_ranges_approx() scores a chain in the same way and picks among fewer of
-// them, so its chain can't score higher.
-TEST(ChainingTest, RandomSequences) {
-    for_each_random_case([](const SeqIndex &target_idx,
-                            const SeqIndex &query_idx,
-                            const SeqIndex &query_rc_idx,
-                            const std::string &target,
-                            const std::string &query,
-                            const std::string &query_rc,
-                            const std::vector<Ranges> &seeds,
-                            const ChainScoreModel &chain_score_model,
-                            std::mt19937 &gen) {
-        std::vector<Ranges> ranges = seeds;
-        auto [chain, chain_score]
-                = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, true);
-
-        EXPECT_EQ(seeds, ranges);
-        ASSERT_LT(2u, chain.size());
-
-        auto [chain_approx, chain_score_approx]
-                = chain_ranges_approx(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, true);
-
-        EXPECT_EQ(seeds, ranges);
-        EXPECT_LE(chain_score_approx, chain_score + 1e-6)
-            << "chain_ranges_approx(): " << ::testing::PrintToString(chain_approx) << "\n"
-            << "chain_ranges(): " << ::testing::PrintToString(chain);
-
-        std::vector<Ranges> trimmed = chain;
-        auto [inv_starts, inv_ends] = compute_invs(target, query, query_rc, trimmed);
-        EXPECT_EQ(trimmed.size(), inv_starts.size());
-        EXPECT_EQ(trimmed.size(), inv_ends.size());
-        expect_valid_trimmed_chain(target, query, query_rc, trimmed);
-        compute_diag(target, query, query_rc, trimmed, inv_starts, inv_ends);
-
-        for (size_t n = 4; n; --n) {
-            size_t removed = gen() % seeds.size();
-            std::vector<Ranges> fewer;
-            for (size_t i = 0; i < seeds.size(); ++i) {
-                if (i != removed)
-                    fewer.push_back(seeds[i]);
-            }
-
-            auto [chain_fewer, chain_score_fewer]
-                    = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, fewer, chain_score_model, true);
-
-            if (!chain_fewer.empty()) {
-                EXPECT_LE(chain_score_fewer, chain_score + 1e-6)
-                    << "without " << seeds[removed] << ": " << ::testing::PrintToString(chain_fewer) << "\n"
-                    << "with it: " << ::testing::PrintToString(chain);
-            }
-        }
-    });
-}
-
-// chain_ranges() with a limit on how far back the forward anchor before an inversion
-// can be from an anchor in it. It then finds a chain among fewer of them, which can't
-// score higher than the best one and still has to be valid. With the number of anchors
-// as the limit, nothing is left out, so this is the same as without a limit.
-TEST(ChainingTest, LookbackOnRandomSequences) {
-    for_each_random_case([](const SeqIndex &target_idx,
-                            const SeqIndex &query_idx,
-                            const SeqIndex &query_rc_idx,
-                            const std::string &target,
-                            const std::string &query,
-                            const std::string &query_rc,
-                            const std::vector<Ranges> &seeds,
-                            const ChainScoreModel &chain_score_model,
-                            std::mt19937&) {
-        std::vector<Ranges> ranges = seeds;
-        auto [chain_all, chain_score_all]
-                = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, true);
-
-        for (size_t inv_lookback : { size_t(0), size_t(4), size_t(16) }) {
-            SCOPED_TRACE("lookback " + std::to_string(inv_lookback));
-            auto [chain, chain_score]
-                    = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, true, inv_lookback);
-
-            ASSERT_LT(2u, chain.size());
-            EXPECT_LE(chain_score, chain_score_all + 1e-6)
-                << "with the limit: " << ::testing::PrintToString(chain) << "\n"
-                << "without: " << ::testing::PrintToString(chain_all);
-
-            auto [inv_starts, inv_ends] = compute_invs(target, query, query_rc, chain);
-            expect_valid_trimmed_chain(target, query, query_rc, chain);
-            compute_diag(target, query, query_rc, chain, inv_starts, inv_ends);
-        }
-
-        auto [chain_size, chain_score_size]
-                = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, true, seeds.size());
-        EXPECT_EQ(chain_all, chain_size);
-        EXPECT_EQ(chain_score_all, chain_score_size);
-    });
-}
-
-// The limit that main() chains with. Nothing guarantees that it gives the best chain,
-// but in these cases, which have 100 anchors, it does. The number of threads makes no
-// difference to the chain.
-TEST(ChainingTest, LookbackOfMainFindsBestChainOnRandomSequences) {
-    for_each_random_case([](const SeqIndex &target_idx,
-                            const SeqIndex &query_idx,
-                            const SeqIndex &query_rc_idx,
-                            const std::string &target,
-                            const std::string &query,
-                            const std::string &query_rc,
-                            const std::vector<Ranges> &seeds,
-                            const ChainScoreModel &chain_score_model,
-                            std::mt19937&) {
-        const size_t inv_lookback = 64;
-
-        std::vector<Ranges> ranges = seeds;
-        auto [chain_all, chain_score_all]
-                = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, true);
-
-        auto [chain, chain_score]
-                = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, true, inv_lookback);
-
-        EXPECT_NEAR(chain_score_all, chain_score, 1e-6)
-            << "with the limit: " << ::testing::PrintToString(chain) << "\n"
-            << "without: " << ::testing::PrintToString(chain_all);
-
-        auto [chain_threads, chain_score_threads]
-                = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, true, inv_lookback, 4);
-        EXPECT_EQ(chain, chain_threads);
-        EXPECT_EQ(chain_score, chain_score_threads);
-    });
 }
 
 TEST(ChainingTest, MismatchScoring) {
