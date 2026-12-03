@@ -76,13 +76,14 @@ polylog_and_partial(long double ilogit_z, long double q, size_t l_s,
     return std::make_tuple(li, li_part, dli, dli_part, l_s_est);
 }
 
-ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L)
+ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L, bool verbose)
       : model_type(ModelType::GAP_LOG),
         gap_switch(L) {
     assert(e >= e_i);
     assert(e_i >= e_s);
 
-    std::cout << "sub rate: " << e_s << " sub+short indel: " << e_i << " error: " << e << " L_s: " << L << std::endl;
+    if (verbose)
+        std::cout << "sub rate: " << e_s << " sub+short indel: " << e_i << " error: " << e << " L_s: " << L << std::endl;
 
     p = e;
 
@@ -160,33 +161,27 @@ ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L
         // assert(q >= q_a);
         // assert(q <= q_b);
 
-        std::cerr << (!init ? "Fit: " : "Init: ")
-                  << "z: " << z << " ";
-        // if (!init)
-        //     std::cerr << "(" << logit(ilgtz_a) << "," << logit(ilgtz_b) << ") ";
-
+        std::cerr << (!init ? "Fit: " : "Init: ") << "z: " << z << " ";
         std::cerr << "log2q: " << std::log2(q) << " ";
-        // if (!init)
-        //     std::cerr << "(" << std::log(q_a) << "," << std::log(q_b) << ") ";
-
         std::cerr << "r: " << r_long
                 // << " r_est: " << r_long_est
                 << " "
-                  << "L: " << L
+                << "L: " << L
                 //   << " L_est: " << l_s_est
-                  << "\t"
+                << "\t"
                 //   << "z_err: " << z_err
                 //   << " q_err: " << q_err
                 //   << " "
                 //   << "r_err: " << r_err
                 //   << " l_err: " << l_err
                 //   << " "
-                  << "err: " << err << "\t"
-                  << "etol: " << etol
-                  << std::endl;
+                << "err: " << err << "\t"
+                << "etol: " << etol
+                << std::endl;
     };
 
-    print_fit(true);
+    if (verbose)
+        print_fit(true);
 
     long double mean;
     long double l2p_i;
@@ -202,14 +197,16 @@ ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L
 
     long double me = SeqIndex::get_match_score();
 
-    std::cout << "P(I) = " << std::exp2(l2p_i) << " 1-P(I) = " << std::exp2(l2p_i_c) << " E[L]: " << mean
-              << "\nraw"
-              << "\tM = " << M
-              << "\tX = " << X
-              << "\tM1 = " << M + me
-              << "\tX1 = " << X + me
-              << "\tO = " << O << "\tE_1(log term) = " << a << "\tE_2(lin term) = " << b
-              << std::endl;
+    if (verbose) {
+        std::cout << "P(I) = " << std::exp2(l2p_i) << " 1-P(I) = " << std::exp2(l2p_i_c) << " E[L]: " << mean
+                << "\nraw"
+                << "\tM = " << M
+                << "\tX = " << X
+                << "\tM1 = " << M + me
+                << "\tX1 = " << X + me
+                << "\tO = " << O << "\tE_1(log term) = " << a << "\tE_2(lin term) = " << b
+                << std::endl;
+    }
 
     assert(M + me > 0);
     assert(X + me < 0);

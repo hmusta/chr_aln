@@ -30,6 +30,7 @@
 #include <progress_bar.hpp>
 
 int main(int argc, char** argv) {
+    bool verbose = true;
     if (argc <= 6) {
         std::cerr << "Usage: chr_aln REF.fa QRY.fa MUMMER.out NTHREADS CHECK_INVERSIONS CHAIN_OUT.out [CHAIN_QRY_RC] [ACCURATE_MODE]"
                   << std::endl;
@@ -162,8 +163,8 @@ int main(int argc, char** argv) {
         throw std::runtime_error("Min. MUM length too short");
     }
 
-    ScoreModel score_model_log(0.005, 0.007, 0.02, 26);
-    ChainScoreModel chain_score_model(score_model_log, min_mum_length, max_gap);
+    ScoreModel score_model_log(0.005, 0.007, 0.02, 26, verbose);
+    ChainScoreModel chain_score_model(score_model_log, min_mum_length, max_gap, verbose);
     std::cout << chain_score_model << "\n\n";
 
     ScoreModel score_model = ScoreModel::get_model_from_gaplog(chain_score_model.get_connection_score_model(0.005, 0.007, 0.02, 26));
@@ -177,7 +178,7 @@ int main(int argc, char** argv) {
     }
 
     ChainScoreModel local_chain_score_model = min_mum_length != k
-        ? ChainScoreModel(score_model_log, k, max_gap)
+        ? ChainScoreModel(score_model_log, k, max_gap, verbose)
         : chain_score_model;
 
     if (min_mum_length != k)
@@ -241,7 +242,8 @@ int main(int argc, char** argv) {
                       exp_mismatch_frac_between_mum_bp,
                       check_inversions, nthreads_chaining,
                       true /* show_progress */,
-                      false /* show_progress_per_chaining */);
+                      false /* show_progress_per_chaining */,
+                      verbose);
 
     auto init_storage = [&]() {
         return std::make_tuple(std::vector<std::tuple<int64_t, uint64_t, uint64_t>>(

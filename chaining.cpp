@@ -11,7 +11,8 @@ struct Mass {
 ScoreModel ChainScoreModel::get_connection_score_model(long double e_s,
                                                        long double e_i,
                                                        long double e,
-                                                       size_t long_indel_cutoff) const {
+                                                       size_t long_indel_cutoff,
+                                                       bool verbose) const {
     long double s_odds = e_s / (1.0L - e_s);
 
     long double e_s_p = get_sub_rate_est();
@@ -22,14 +23,18 @@ ScoreModel ChainScoreModel::get_connection_score_model(long double e_s,
     long double e_i_p = rho * e_i / (1.0L + (rho - 1.0L) * e_i);
     long double e_p = rho * e / (1.0L + (rho - 1.0L) * e);
 
-    std::cerr << "e_s: " << e_s << "\te_i: " << e_i << "\te: " << e << "\tL: " << long_indel_cutoff << "\t->\t"
-              << "e_s': " << e_s_p << "\te_i': " << e_i_p << "\te': " << e_p
-              << std::endl;
+    if (verbose) {
+        std::cerr << "e_s: " << e_s << "\te_i: " << e_i << "\te: " << e << "\tL: " << long_indel_cutoff << "\t->\t"
+                << "e_s': " << e_s_p << "\te_i': " << e_i_p << "\te': " << e_p
+                << std::endl;
+    }
 
-    return ScoreModel(e_s_p, e_i_p, e_p, long_indel_cutoff);
+    return ScoreModel(e_s_p, e_i_p, e_p, long_indel_cutoff, verbose);
 }
 
-std::pair<std::vector<double>, double> generate_mismatch_scores(const ScoreModel &score_model, size_t min_len) {
+std::pair<std::vector<double>, double> generate_mismatch_scores(const ScoreModel &score_model,
+                                                                size_t min_len,
+                                                                bool print = false) {
     std::vector<double> est_mismatches(min_len, 0);
     OffsetVector<Mass> masses(min_len, Mass{.pmf=0.0L, .cmf=0.0L, .sf=1.0L});
 
@@ -54,12 +59,12 @@ std::pair<std::vector<double>, double> generate_mismatch_scores(const ScoreModel
     long double lsub_rate = ls_odds + lsub_rate_c;
     long double sub_rate = std::exp(lsub_rate);
 
-    // long double l2_1mpi = m - lsub_rate_c / M_LN2;
-
-    std::cerr << "log(o(s)): " << ls_odds
-              << "\tlsub_rate: " << lsub_rate << " lsub_rate_c: " << lsub_rate_c
-              << "\tsub_rate: " << std::exp(lsub_rate)
-              << std::endl;
+    if (print) {
+        std::cerr << "log(o(s)): " << ls_odds
+                << "\tlsub_rate: " << lsub_rate << " lsub_rate_c: " << lsub_rate_c
+                << "\tsub_rate: " << std::exp(lsub_rate)
+                << std::endl;
+    }
 
     auto lb_i = [](long double lp, long double lq, long double lx, size_t i, size_t k) {
         assert(k > i);
@@ -88,9 +93,8 @@ std::pair<std::vector<double>, double> generate_mismatch_scores(const ScoreModel
     assert(std::abs(lvarphi(lsub_rate, lsub_rate_c, xstar, min_len)) <= etol * min_len / xstar);
 
     long double lxstar = std::log(xstar);
-    std::cerr << "x_star: " << xstar << " log(x_star): " << lxstar << std::endl;
-
-    // long double lxstar_c = log1mexp(lxstar);
+    if (print)
+        std::cerr << "x_star: " << xstar << " log(x_star): " << lxstar << std::endl;
 
     long double lc = [&]() {
         long double lc = lxstar * (1 - static_cast<ssize_t>(min_len));
@@ -105,15 +109,14 @@ std::pair<std::vector<double>, double> generate_mismatch_scores(const ScoreModel
         return lc + logsumexp(lbis_n.begin(), lbis_n.end()) - logsumexp(lbis.begin(), lbis.end());
     }();
 
-    std::cerr << "c: " << std::exp(lc) << " log(c): " << lc << std::endl;
-    // double c2 = x + lalph_size_m1 + lalph_size + lxstar;
-    // double c2 = x_approx + l2_1mpi + lxstar / M_LN2;
-    // double c2 = l2_1mpi + lxstar / M_LN2;
+    if (print)
+        std::cerr << "c: " << std::exp(lc) << " log(c): " << lc << std::endl;
+
     double c2 = (sub_rate_c - xstar) / ((1.0L - xstar) * min_len - xstar);
     assert(c2 >= 0.0L);
-    std::cerr << "c2: " << c2 << std::endl;
 
-    bool print = true;
+    if (print)
+        std::cerr << "c2: " << c2 << std::endl;
 
     auto update = [&,k=static_cast<ssize_t>(min_len)](Mass&& mass, long double nmismatches, bool print = false) {
         assert(masses.size());
@@ -228,7 +231,8 @@ std::pair<std::vector<double>, double> generate_mismatch_scores(const ScoreModel
 
 ChainScoreModel::ChainScoreModel(const ScoreModel &score_model,
                         size_t min_seed_len,
-                    size_t mx_gap)
+                    size_t mx_gap,
+                    bool verbose)
       : match_s(1),
         mismatch_s(0),
         m(score_model.M),
@@ -238,7 +242,7 @@ ChainScoreModel::ChainScoreModel(const ScoreModel &score_model,
         min_len(min_seed_len) {
     assert(score_model.model_type == ScoreModel::ModelType::GAP_LOG);
 
-    std::tie(est_mismatches, c2) = generate_mismatch_scores(score_model, min_seed_len);
+    std::tie(est_mismatches, c2) = generate_mismatch_scores(score_model, min_seed_len, verbose);
     assert(c2 >= 0.0L);
 
     h = -score_model.a;
@@ -1248,7 +1252,8 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                        bool check_inversions,
                        size_t nthreads,
                        bool show_progress,
-                       bool show_progress_per_chaining) {
+                       bool show_progress_per_chaining,
+                       bool verbose) {
     std::string_view target = target_idx.seq;
     std::string_view query = query_idx.seq;
     std::string_view query_rc = query_rc_idx.seq;
@@ -1289,10 +1294,12 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                                         query_w.size());
             assert(is_reverse_complement(query_w, query_rc_w));
 
-            std::cout << "Continue i: " << i << " in "
-                      << ti+1 << "-" << ti + target_w.size() << "(" << target_w.size() << ")\t"
-                      << qi+1 << "-" << qi + query_w.size() << "(" << query_w.size() << ")\t"
-                      << std::endl;
+            if (verbose) {
+                std::cout << "Continue i: " << i << " in "
+                        << ti+1 << "-" << ti + target_w.size() << "(" << target_w.size() << ")\t"
+                        << qi+1 << "-" << qi + query_w.size() << "(" << query_w.size() << ")\t"
+                        << std::endl;
+            }
             std::vector<Ranges> mums;
             size_t num_fw_seeds = 0;
             size_t num_rc_seeds = 0;
@@ -1301,10 +1308,12 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                 num_rc_seeds += mum.qorientation;
                 mums.emplace_back(std::move(mum));
             }, seed_type);
-            std::cout << "\tReseeding found "
-                    << num_fw_seeds << " fw seeds and "
-                    << num_rc_seeds << " rc seeds"
-                    << std::endl;
+            if (verbose) {
+                std::cout << "\tReseeding found "
+                        << num_fw_seeds << " fw seeds and "
+                        << num_rc_seeds << " rc seeds"
+                        << std::endl;
+            }
 
             if (mums.empty())
                 continue;
@@ -1321,7 +1330,8 @@ void reseed_large_gaps(const SeqIndex &target_idx,
             //     k,
             //     max_gap
             // );
-            std::cout << "\tChaining" << std::endl;
+            if (verbose)
+                std::cout << "\tChaining" << std::endl;
 
             auto [local_chain, local_chain_score] = chain_ranges(
                 target_idx, query_idx, query_rc_idx, target_w, query_w, query_rc_w, mums, local_chain_score_model,
@@ -1332,12 +1342,15 @@ void reseed_large_gaps(const SeqIndex &target_idx,
 
             if (local_chain.empty()) {
                 std::sort(mums.begin(), mums.end());
-                std::cout << "Continue i: " << i << " no chain found.\n";
-                std::cout << "Has large gap: " << has_large_gap(query_w, target_w) << "\n";
+                if (verbose) {
+                    std::cout << "Continue i: " << i << " no chain found.\n";
+                    std::cout << "Has large gap: " << has_large_gap(query_w, target_w) << "\n";
+                }
                 continue;
             }
 
-            std::cout << "\tDone!" << std::endl;
+            if (verbose)
+                std::cout << "\tDone!" << std::endl;
 
             assert(local_chain.size() > 2);
 
@@ -1379,15 +1392,17 @@ void reseed_large_gaps(const SeqIndex &target_idx,
             assert(new_qbegin < new_qend);
             size_t new_qry_coverage = new_qend - new_qbegin;
 
-            std::cout << "Continue i: " << i << " "
-                    << "(" << new_fw_seeds << " fwd and " << new_rc_seeds << " rc). "
-                    << "rechaining locally: "
-                    << new_anchor_count << " anchors. "
-                    << "Ref coverage: "
-                    << new_rbegin+1 << "-" << new_rend << " " << new_ref_coverage << " / " << target_w.size() << " "
-                    << "Qry coverage: "
-                    << new_qbegin+1 << "-" << new_qend << " " << new_qry_coverage << " / " << query_w.size()
-                    << "\n";
+            if (verbose) {
+                std::cout << "Continue i: " << i << " "
+                        << "(" << new_fw_seeds << " fwd and " << new_rc_seeds << " rc). "
+                        << "rechaining locally: "
+                        << new_anchor_count << " anchors. "
+                        << "Ref coverage: "
+                        << new_rbegin+1 << "-" << new_rend << " " << new_ref_coverage << " / " << target_w.size() << " "
+                        << "Qry coverage: "
+                        << new_qbegin+1 << "-" << new_qend << " " << new_qry_coverage << " / " << query_w.size()
+                        << "\n";
+            }
 
             best_chain.insert(best_chain.begin() + i, jt_b, jt_e);
 
@@ -1468,14 +1483,19 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                 mums.emplace_back(std::move(mum));
             };
 
-            std::cout << "Switch i: " << i << " in "
-                      << ti_1+1 << "-" << ti_1 + tlen << "(" << tlen << ")\t"
-                      << qi_1+1 << "-" << qi_1 + qlen << "(" << qlen << ")" << std::endl;
+            if (verbose) {
+                std::cout << "Switch i: " << i << " in "
+                        << ti_1+1 << "-" << ti_1 + tlen << "(" << tlen << ")\t"
+                        << qi_1+1 << "-" << qi_1 + qlen << "(" << qlen << ")" << std::endl;
 
-            std::cout << "\tfwd" << std::endl;
+                std::cout << "\tfwd" << std::endl;
+            }
+
             call_seeds(query_w, query_rc_w, target_idx, target_w, k, push_mum, seed_type);
 
-            std::cout << "\trc" << std::endl;
+            if (verbose)
+                std::cout << "\trc" << std::endl;
+
             call_seeds(query_w, query_rc_w, target_idx, target_w, k, push_mum, seed_type,
                        0, query_w_1.size(),
                        0, query_rc_w_1.size(),
@@ -1497,7 +1517,8 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                 assert(query_w_j.end() <= query_rc_w.end());
                 assert(target_w.begin() <= target_w_j.begin());
                 assert(target_w_j.end() <= target_w.end());
-                std::cout << "\tSwitch internal j: " << j << std::endl;
+                if (verbose)
+                    std::cout << "\tSwitch internal j: " << j << std::endl;
                 call_seeds(query_w, query_rc_w, target_idx, target_w, k, push_mum, seed_type,
                            0, 0,
                            query_w_j.data() - query_rc_w.data(), query_w_j.data() - query_rc_w.data() + query_w_j.size(),
@@ -1510,7 +1531,8 @@ void reseed_large_gaps(const SeqIndex &target_idx,
             assert(query_w_2.end() <= query_rc_w.end());
             assert(target_w.begin() <= target_w_2.begin());
             assert(target_w_2.end() <= target_w.end());
-            std::cout << "\tSwitch end" << std::endl;
+            if (verbose)
+                std::cout << "\tSwitch end" << std::endl;
             call_seeds(query_w, query_rc_w, target_idx, target_w, k, push_mum, seed_type,
                        query_w.size() - query_rc_w_2.size(), query_w.size(),
                        query_rc_w.size() - query_w_2.size(), query_rc_w.size(),
@@ -1525,27 +1547,33 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                 num_rc_seeds += mum.qorientation;
             }
 
-            std::cout << "\treseeding found "
-                    << num_fw_seeds << " fw seeds and "
-                    << num_rc_seeds << " rc seeds in"
-                    << std::endl;
+            if (verbose) {
+                std::cout << "\treseeding found "
+                        << num_fw_seeds << " fw seeds and "
+                        << num_rc_seeds << " rc seeds in"
+                        << std::endl;
+            }
 
             if (mums.empty())
                 continue;
 
-            std::cout << "\tChaining" << std::endl;
+            if (verbose)
+                std::cout << "\tChaining" << std::endl;
             auto [local_chain, local_chain_score] = chain_ranges(
                 target_idx, query_idx, query_rc_idx, target_w, query_w, query_rc_w, mums, local_chain_score_model,
                 check_inversions,
                 std::min<size_t>(nthreads, mums.size() * (mums.size() - 1)),
                 show_progress_per_chaining
             );
-            std::cout << "\tDone!" << std::endl;
+            if (verbose)
+                std::cout << "\tDone!" << std::endl;
 
             if (local_chain.empty()) {
                 std::sort(mums.begin(), mums.end());
-                std::cout << "Switch i: " << i << " no chain found.\n";
-                std::cout << "Has large gap: " << has_large_gap(query_w, target_w) << "\n";
+                if (verbose) {
+                    std::cout << "Switch i: " << i << " no chain found.\n";
+                    std::cout << "Has large gap: " << has_large_gap(query_w, target_w) << "\n";
+                }
                 continue;
             }
 
@@ -1590,18 +1618,21 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                 new_covered += local_chain[j].rend - std::max(local_chain[j].rbegin, local_chain[j - 1].rend);
             }
 
-            std::cout << "\tSwitch i: [" << it_b - best_chain.begin() << ":" << it_e - best_chain.begin() << ") "
-                    << "(" << new_fw_seeds << " fwd and " << new_rc_seeds << " rc). "
-                    << "rechaining locally: "
-                    << prev_anchor_count << " -> " << new_anchor_count << " anchors. "
-                    << "Coverage "
-                    << prev_covered << " -> " << new_covered
-                    << " / " << target_w.size() << ","
-                    << query_w.size()
-                    << "\n";
+            if (verbose) {
+                std::cout << "\tSwitch i: [" << it_b - best_chain.begin() << ":" << it_e - best_chain.begin() << ") "
+                        << "(" << new_fw_seeds << " fwd and " << new_rc_seeds << " rc). "
+                        << "rechaining locally: "
+                        << prev_anchor_count << " -> " << new_anchor_count << " anchors. "
+                        << "Coverage "
+                        << prev_covered << " -> " << new_covered
+                        << " / " << target_w.size() << ","
+                        << query_w.size()
+                        << "\n";
+            }
 
             if (new_covered <= prev_covered) {
-                std::cout << "Switch i: " << i << " skipping.\n";
+                if (verbose)
+                    std::cout << "Switch i: " << i << " skipping.\n";
                 continue;
             }
 
@@ -1619,7 +1650,8 @@ void reseed_large_gaps(const SeqIndex &target_idx,
         }
     }
 
-    std::cout << "Updated chain: " << old_chain_size << " -> " << best_chain.size() << "\n";
+    if (verbose)
+        std::cout << "Updated chain: " << old_chain_size << " -> " << best_chain.size() << "\n";
 }
 
 std::pair<Diag, Diag> compute_diag(const std::string& target,

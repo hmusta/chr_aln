@@ -5,8 +5,9 @@
 #include <limits>
 
 struct SeqIndex {
-    SeqIndex(const std::string &s) : seq(s) {
-        std::cerr << "Indexing sequence of length " << seq.size() << std::endl;
+    SeqIndex(const std::string &s, bool verbose = false) : seq(s) {
+        if (verbose)
+            std::cerr << "Indexing sequence of length " << seq.size() << std::endl;
 
         prefix_l2probs_kp1.reserve(seq.size() - (entropy_k + 1) + 2);
         prefix_l2probs_k.reserve(seq.size() - entropy_k + 2);
@@ -15,9 +16,6 @@ struct SeqIndex {
         prefix_l2probs_k.emplace_back(0.0L);
 
         call_kmer_l2probs(seq, entropy_k + 1, [&](kmer_t, long double l2prob) {
-            if (!std::isfinite(l2prob + prefix_l2probs_kp1.back())) {
-                std::cerr << "fjfjfj\t" << prefix_l2probs_kp1.back() << " + " << l2prob << " = " << prefix_l2probs_kp1.back() + l2prob << std::endl;
-            }
             l2prob += prefix_l2probs_kp1.back();
             assert(!std::isnan(l2prob));
             assert(!std::isnan(-l2prob));
@@ -33,7 +31,8 @@ struct SeqIndex {
             prefix_l2probs_k.emplace_back(l2prob);
         });
 
-        std::cerr << "Done indexing!" << std::endl;
+        if (verbose)
+            std::cerr << "Done indexing!" << std::endl;
     }
 
     static long double get_match_score() { return -l2probs_kmer[1][init_kmer("A")]; }

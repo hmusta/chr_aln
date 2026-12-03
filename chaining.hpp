@@ -286,7 +286,8 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                        bool check_inversions = false,
                        size_t nthreads = 1,
                        bool show_progress = false,
-                       bool show_progress_per_chaining = false);
+                       bool show_progress_per_chaining = false,
+                       bool verbose = false);
 
 std::pair<Diag, Diag> compute_diag(const std::string& target,
                                    const std::string& query,

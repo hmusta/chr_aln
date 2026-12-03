@@ -538,9 +538,14 @@ TEST(ChainingTest, InvOpenedAtFirstSeedIsChained) {
     auto [chain, chain_score]
             = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model, check_inversions);
 
-    ASSERT_EQ(expected.size() + 2, chain.size()) << ::testing::PrintToString(chain);
+    ASSERT_GT(chain.size(), 2) << ::testing::PrintToString(chain);
+    chain.pop_back();
+    chain.erase(chain.begin(), chain.begin() + 1);
+    ASSERT_EQ(expected.size(), chain.size()) << ::testing::PrintToString(chain)
+                                             << "\nvs.\n"
+                                             << ::testing::PrintToString(expected);
     for (size_t i = 0; i < expected.size(); ++i) {
-        EXPECT_EQ(expected[i], chain[i + 1]) << i;
+        EXPECT_EQ(expected[i], chain[i]) << i;
     }
 }
 

@@ -90,7 +90,7 @@ struct ScoreModel {
         assert(gap_ext_p == static_cast<Penalty>(match_s - gap_ext_s * 2));
     }
 
-    ScoreModel(long double e_s, long double e_i, long double e, size_t long_indel_cutoff);
+    ScoreModel(long double e_s, long double e_i, long double e, size_t long_indel_cutoff, bool verbose = false);
 
     ScoreModel(Score m, Score x, Score o1, Score e1, Score o2, Score e2, Score io, Score ie, Score idf = 1)
           : match_s(m), mismatch_s(x),
