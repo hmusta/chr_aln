@@ -1084,12 +1084,10 @@ chain_ranges_impl(const SeqIndex &target_idx,
     // start_succ that it can be reached with, and the inversion is extended and closed
     // from each. Every hop is scored by update().
     //
-    // inv_lookback limits this. An anchor in an inversion then only keeps these for the
-    // (prev, start) pairs of which prev, and so also start, is among the inv_lookback
-    // anchors before it in the table. Of all others, it keeps the one with the best
-    // unclosed score, which is used if nothing that it keeps for those pairs is better.
-    // With the number of anchors, this is all pairs. Without it, an anchor would keep
-    // something for every forward anchor before it, which is too much to store
+    // inv_lookback limits this. An anchor in an inversion is then only extended and
+    // closed for the (prev, start) pair with its best unclosed score, and for the pairs
+    // of which prev, and so also start, is among the inv_lookback anchors before it in
+    // the table. With the number of anchors, this is all pairs
     auto chain_lookback = [&](size_t inv_lookback) {
         const size_t npos = ChainTableElem::npos;
         const size_t size = dp_table.size();
@@ -1118,44 +1116,9 @@ chain_ranges_impl(const SeqIndex &target_idx,
             size_t last = npos;
         };
 
-        // prev, start, start_succ. An anchor has these for the pairs that it looks back at
+        // prev, start, start_succ
         using Key = std::tuple<size_t, size_t, size_t>;
         std::vector<std::map<Key, State>> states(size);
-
-        // the best way to get to an anchor with any other pair, and the anchor of the
-        // inversion that it is extended from there
-        struct Far {
-            Key key;
-            size_t from = npos;
-            ChainScore unclosed = ScoreModel::ninf_s;
-        };
-        std::vector<Far> far(size);
-
-        // j can be reached from the anchor from of the same inversion with this score.
-        // Only what is kept for j changes here
-        auto add_state = [&](size_t j, const Key &key, size_t from, ChainScore unclosed) {
-            assert(std::get<0>(key) < j);
-            if (j - std::get<0>(key) <= inv_lookback) {
-                State &state = states[j][key];
-                state.froms.emplace_back(from, unclosed);
-                if (unclosed > state.unclosed) {
-                    state.unclosed = unclosed;
-                    state.last = from;
-                }
-            } else if (unclosed > far[j].unclosed) {
-                far[j] = Far { key, from, unclosed };
-            }
-        };
-
-        // the anchor that i was extended from with this key, in the state that was kept
-        auto get_last = [&](size_t i, const Key &key) {
-            auto find = states[i].find(key);
-            if (find != states[i].end())
-                return find->second.last;
-
-            assert(far[i].key == key);
-            return far[i].from;
-        };
 
         ProgressBar progress_bar(size * (size - 1) / 2, "Chaining", std::cerr, !show_progress);
 
@@ -1187,31 +1150,34 @@ chain_ranges_impl(const SeqIndex &target_idx,
                     }
 
                     // j opens an inversion after i
-                    add_state(j, Key(i, j, npos), npos,
-                              dp_table[i].chain_score
-                                + get_inv_score.operator()<true>(dp_table[j].it->qbegin,
-                                                                 dp_table[j].it->qend));
+                    State &state = states[j][Key(i, j, npos)];
+                    state.unclosed = dp_table[i].chain_score
+                            + get_inv_score.operator()<true>(dp_table[j].it->qbegin,
+                                                             dp_table[j].it->qend);
+                    state.froms.emplace_back(npos, state.unclosed);
                 }
 
                 continue;
             }
 
-            // everything for the pairs that i looks back at, and the best one of the
-            // others if it is better than all of these
-            std::vector<std::pair<const Key*, const State*>> kept;
+            // the pair with the best unclosed score is always kept
+            size_t best_prev = npos;
+            size_t best_start = npos;
             ChainScore best_unclosed = ScoreModel::ninf_s;
             for (const auto &[key, state] : states[i]) {
-                assert(std::get<0>(key) < std::get<1>(key) && std::get<1>(key) <= i);
-                kept.emplace_back(&key, &state);
-                best_unclosed = std::max(best_unclosed, state.unclosed);
+                if (state.unclosed > best_unclosed) {
+                    best_unclosed = state.unclosed;
+                    best_prev = std::get<0>(key);
+                    best_start = std::get<1>(key);
+                }
             }
 
-            State far_state;
-            if (far[i].unclosed > best_unclosed) {
-                far_state.froms.emplace_back(far[i].from, far[i].unclosed);
-                far_state.unclosed = far[i].unclosed;
-                far_state.last = far[i].from;
-                kept.emplace_back(&far[i].key, &far_state);
+            std::vector<const std::pair<const Key, State>*> kept;
+            for (const auto &entry : states[i]) {
+                const auto &[prev, start, start_succ] = entry.first;
+                assert(prev < start && start <= i);
+                if ((prev == best_prev && start == best_start) || i - prev <= inv_lookback)
+                    kept.emplace_back(&entry);
             }
 
             if (kept.empty())
@@ -1219,9 +1185,8 @@ chain_ranges_impl(const SeqIndex &target_idx,
 
             #pragma omp parallel for num_threads(num_threads)
             for (size_t j = i + 1; j < size; ++j) {
-                for (const auto &[key_ptr, state_ptr] : kept) {
-                    const Key &key = *key_ptr;
-                    const State &state = *state_ptr;
+                for (const auto *entry : kept) {
+                    const auto &[key, state] = *entry;
                     const auto &[prev, start, start_succ] = key;
 
                     if (is_inv(j)) {
@@ -1234,7 +1199,13 @@ chain_ranges_impl(const SeqIndex &target_idx,
                         if (!hop.valid)
                             continue;
 
-                        add_state(j, Key(prev, start, i == start ? j : start_succ), i, hop.score);
+                        State &next_state = states[j][Key(prev, start, i == start ? j : start_succ)];
+                        next_state.froms.emplace_back(i, hop.score);
+                        if (hop.score > next_state.unclosed) {
+                            next_state.unclosed = hop.score;
+                            next_state.last = i;
+                        }
+
                         continue;
                     }
 
@@ -1258,7 +1229,7 @@ chain_ranges_impl(const SeqIndex &target_idx,
                         if (i != start) {
                             // the anchors between start and i are all reached with the
                             // same prev, start and start_succ
-                            for (size_t k = from; k != start; k = get_last(k, key)) {
+                            for (size_t k = from; k != start; k = states[k].at(key).last) {
                                 inv.emplace_back(k);
                             }
 
@@ -1266,12 +1237,6 @@ chain_ranges_impl(const SeqIndex &target_idx,
                         }
                     }
                 }
-            }
-
-            // only the anchors that i was extended from with the best scores are needed
-            // from here on, to go back along an inversion
-            for (auto &[key, state] : states[i]) {
-                std::vector<std::pair<size_t, ChainScore>>().swap(state.froms);
             }
         }
 

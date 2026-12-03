@@ -266,15 +266,14 @@ extract_gap_seqs_switch(std::string_view target,
 //
 // What an inversion scores is only known once it is closed, and it depends on the
 // forward anchor before the inversion and on the anchor that opened it. An anchor in an
-// inversion keeps the ways to get to it for the pairs of these of which both anchors
-// are among the inv_lookback anchors before it, in the order in which the anchors are
-// chained, and the inversion is extended and closed from each. Of the ways to get to it
-// with any other pair, it only keeps the one with the best unclosed score, which is
-// used if it is better than all of the others. With 0, that best one is all there is.
-// With the number of anchors, which is what the default stands for, all pairs are
-// kept. This gives the best chain, but the run time can then grow with the sixth power
-// of the number of anchors, and the memory with the square of it. With anything less,
-// the chain can score lower
+// inversion keeps the ways to get to it for each such pair, and inv_lookback limits
+// which of these pairs the inversion is extended and closed for at each of its anchors:
+// the pair with the best unclosed score, and the pairs of which both anchors are among
+// the inv_lookback anchors before that anchor, in the order in which the anchors are
+// chained. With 0, this is only the best pair. With the number of anchors, which is
+// what the default stands for, it is all pairs. This gives the best chain, but the run
+// time can then grow with the sixth power of the number of anchors. With anything
+// less, the chain can score lower
 std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_idx,
                                                    const SeqIndex &query_idx,
                                                    const SeqIndex &query_rc_idx,
