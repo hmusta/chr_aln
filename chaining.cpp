@@ -2,6 +2,8 @@
 
 #include "repeat_aligner.hpp"
 
+#include <map>
+
 struct Mass {
     long double pmf;
     long double cmf;
@@ -804,227 +806,18 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         num_inv[i + 1] = num_inv[i] + is_inv(i);
     }
 
-    // The chains of inverted anchors that can be opened after one forward anchor prev.
-    // They do not depend on the forward anchor that closes the inversion, so they are
-    // kept while the anchors after prev are gone through, and only extended when there
-    // are further inverted anchors before the next one of these
-    struct InvChains {
-        // the inverted anchors after prev that have something left after it, in the
-        // target and in the query, in the order of the table
-        std::vector<size_t> cands;
+    const size_t num_threads = std::max<size_t>(nthreads, 1);
 
-        // hops[b][a] is what the anchor b adds after the anchor a before it
-        std::vector<std::vector<ChainScore>> hops;
+    // the table positions of the inverted and of the forward anchors, in order. The
+    // inverted anchors between the positions i and j are the ones from num_inv[i + 1]
+    // to num_inv[j] of inv_pos
+    std::vector<size_t> inv_pos;
+    std::vector<size_t> fwd_pos;
+    for (size_t i = 0; i < size; ++i) {
+        (is_inv(i) ? inv_pos : fwd_pos).emplace_back(i);
+    }
 
-        // The inversion that the anchor s opens. valid tells if it can come after prev
-        // at all, and trim is how many bases are trimmed off its start. For the anchor
-        // b, at b - s: the best unclosed score up to b, the anchor before b for that
-        // score, and the anchor after s
-        struct Row {
-            bool valid = false;
-            SOffset trim = 0;
-            std::vector<ChainScore> unclosed;
-            std::vector<size_t> last;
-            std::vector<size_t> succ;
-        };
-        std::vector<Row> rows;
-
-        // the position of the table up to which the inverted anchors are in cands
-        size_t scanned = 0;
-    };
-
-    // The unclosed score up to the anchor b if it comes after the anchor a in the
-    // inversion of row, which the anchor s opens after the forward anchor prev, or
-    // ninf_s if it cannot
-    auto get_ext_score = [&](const InvChains &chains, const Ranges &prev, size_t s,
-                             const InvChains::Row &row, size_t a, size_t b) -> ChainScore {
-        assert(s <= a && a < b);
-        ChainScore unclosed_a = row.unclosed[a - s];
-        ChainScore hop_score = chains.hops[b][a];
-        if (unclosed_a <= ScoreModel::ninf_s || hop_score <= ScoreModel::ninf_s)
-            return ScoreModel::ninf_s;
-
-        // if the query of prev reaches a, then a is trimmed there, so the inversion has
-        // to end at a
-        if (prev.qend >= dp_table[chains.cands[a]].it->qbegin)
-            return ScoreModel::ninf_s;
-
-        // what is left of the start has to be in order with the anchor after it
-        if (a == s) {
-            const Ranges &start = *dp_table[chains.cands[s]].it;
-            const Ranges &range_b = *dp_table[chains.cands[b]].it;
-            if (start.rbegin + row.trim >= range_b.rbegin || start.qend - row.trim <= range_b.qend)
-                return ScoreModel::ninf_s;
-        }
-
-        return unclosed_a + hop_score;
-    };
-
-    // an inversion that only has the anchor s in it so far, which is opened after the
-    // forward anchor i and trimmed by trim bases at its start
-    auto init_row = [&](const InvChains &chains, size_t i, size_t s, SOffset trim) {
-        const Ranges &start = *dp_table[chains.cands[s]].it;
-
-        InvChains::Row row;
-        Hop open;
-        update(i, chains.cands[s], &open);
-        row.valid = open.valid;
-        row.trim = trim;
-        row.unclosed.assign(1, dp_table[i].chain_score
-                                + get_inv_score.operator()<true>(start.qbegin, start.qend));
-        row.last.assign(1, npos);
-        row.succ.assign(1, npos);
-        return row;
-    };
-
-    // extends the inversion of row to all anchors of chains that are not in it yet
-    auto extend_row = [&](const InvChains &chains, const Ranges &prev, size_t s, InvChains::Row &row) {
-        if (!row.valid)
-            return;
-
-        const Ranges &start = *dp_table[chains.cands[s]].it;
-
-        // something has to be left of the start for further anchors to come after it
-        bool can_extend = row.trim < static_cast<SOffset>(start.size());
-
-        for (size_t b = s + row.unclosed.size(); b < chains.cands.size(); ++b) {
-            ChainScore best_unclosed = ScoreModel::ninf_s;
-            size_t best_last = npos;
-            for (size_t a = s; can_extend && a < b; ++a) {
-                ChainScore unclosed_b = get_ext_score(chains, prev, s, row, a, b);
-                if (unclosed_b > best_unclosed) {
-                    best_unclosed = unclosed_b;
-                    best_last = a;
-                }
-            }
-
-            row.unclosed.emplace_back(best_unclosed);
-            row.last.emplace_back(best_last);
-            row.succ.emplace_back(best_last == npos ? npos : (best_last == s ? b : row.succ[best_last - s]));
-        }
-    };
-
-    // adds the inverted anchors before the position j of the table to the chains that
-    // can be opened after the forward anchor i
-    auto extend_inv_chains = [&](InvChains &chains, size_t i, size_t j) {
-        const Ranges &prev = *dp_table[i].it;
-        for (size_t &k = chains.scanned; k < j; ++k) {
-            if (!is_inv(k))
-                continue;
-
-            const Ranges &r = *dp_table[k].it;
-            if (r.rend <= prev.rend || r.qend <= prev.qend)
-                continue;
-
-            size_t b = chains.cands.size();
-            chains.cands.emplace_back(k);
-
-            auto &hops = chains.hops.emplace_back(b);
-            for (size_t a = 0; a < b; ++a) {
-                hops[a] = get_inv_hop_score(*dp_table[chains.cands[a]].it, r);
-            }
-
-            // prev only trims the start of an anchor where it overlaps it in the target
-            chains.rows.emplace_back(init_row(chains, i, b, std::max<SOffset>(prev.rend - r.rbegin, 0)));
-            for (size_t s = 0; s < b; ++s) {
-                extend_row(chains, prev, s, chains.rows[s]);
-            }
-        }
-    };
-
-    // The best inversion between the forward anchors i and j, from the chains that can
-    // be opened after i, which have to be extended up to j. Since both forward anchors
-    // are known, so are the trims and the gaps at both ends of the inversion for every
-    // anchor that it can start and end with. Returns the score of the chain up to j and
-    // the anchors of the inversion, from its last one to its first one
-    auto close_inversion = [&](const InvChains &chains, size_t i, size_t j) {
-        assert(chains.scanned == j);
-        std::pair<ChainScore, std::vector<size_t>> best(ScoreModel::ninf_s, {});
-        const Ranges &prev = *dp_table[i].it;
-        const Ranges &next = *dp_table[j].it;
-        if (prev.qend >= next.qbegin)
-            return best;
-
-        const auto &cands = chains.cands;
-        const size_t m = cands.size();
-        bool next_empty = !next.size();
-
-        for (size_t s = 0; s < m; ++s) {
-            if (!chains.rows[s].valid)
-                continue;
-
-            // the query has to advance from the start to the forward anchor after it
-            const Ranges &start = *dp_table[cands[s]].it;
-            if (!next_empty && (start.qend >= next.qend || start.qbegin >= next.qbegin))
-                continue;
-
-            // If the forward anchor after the inversion trims more off the start than
-            // the one before it does, then other anchors can come after the start, so
-            // the inversion that it opens is chained again for this
-            const InvChains::Row *row = &chains.rows[s];
-            InvChains::Row trimmed_row;
-            SOffset start_trim = std::max<SOffset>(row->trim, start.qend - next.qbegin);
-            if (start_trim > row->trim) {
-                trimmed_row = init_row(chains, i, s, start_trim);
-                extend_row(chains, prev, s, trimmed_row);
-                row = &trimmed_row;
-            }
-
-            // closes the inversion after the anchor e, which comes after the anchor pred
-            auto close = [&](size_t e, size_t pred, ChainScore unclosed_e) {
-                Hop hop;
-                hop.start = cands[s];
-                hop.prev = i;
-                hop.unclosed = unclosed_e;
-                if (e != s) {
-                    hop.start_succ = cands[pred == s ? e : row->succ[pred - s]];
-                    hop.end_pred = cands[pred];
-                }
-
-                update(cands[e], j, &hop);
-                if (!hop.valid || hop.score <= best.first)
-                    return;
-
-                best.first = hop.score;
-                best.second.assign(1, cands[e]);
-                if (e != s) {
-                    for (size_t x = pred; x != s; x = row->last[x - s]) {
-                        best.second.emplace_back(cands[x]);
-                    }
-
-                    best.second.emplace_back(cands[s]);
-                }
-            };
-
-            close(s, npos, row->unclosed[0]);
-
-            for (size_t e = s + 1; e < m; ++e) {
-                if (row->unclosed[e - s] <= ScoreModel::ninf_s)
-                    continue;
-
-                // the target has to advance from the end to the forward anchor after it
-                const Ranges &end = *dp_table[cands[e]].it;
-                if (!next_empty && (end.rbegin >= next.rbegin || end.rend >= next.rend))
-                    continue;
-
-                // If e is trimmed when it ends the inversion, then what is left of it
-                // depends on the anchor before it, so close it after each of them
-                SOffset end_trim = std::max<SOffset>({ prev.qend - end.qbegin, end.rend - next.rbegin, 0 });
-                if (!end_trim) {
-                    close(e, row->last[e - s], row->unclosed[e - s]);
-                    continue;
-                }
-
-                for (size_t a = s; a < e; ++a) {
-                    ChainScore unclosed_e = get_ext_score(chains, prev, s, *row, a, e);
-                    if (unclosed_e > ScoreModel::ninf_s)
-                        close(e, a, unclosed_e);
-                }
-            }
-        }
-
-        return best;
-    };
+    auto inv_range = [&](size_t x) -> const Ranges& { return *dp_table[inv_pos[x]].it; };
 
     // The best chain up to each forward anchor has its score in the chain_score of that
     // anchor, and this has what is before the anchor in that chain: the anchors of an
@@ -1036,41 +829,507 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
     };
     std::vector<Pred> preds(size);
 
-    // Only forward anchors are chained here. All anchors that the forward anchor i can
-    // come after are before it in the table, so its score is final when it is its turn.
-    // The chains of inverted anchors that can be opened after i are shared by all hops
-    // from it, so these are not done in parallel for now
+    // the gaps and what is estimated to mismatch between the point (t_a, q_a) and the
+    // point (t_b, q_b)
+    auto get_gap_mm_score = [&](SOffset t_a, SOffset t_b, SOffset q_a, SOffset q_b) -> ChainScore {
+        return get_gap_score(t_a, t_b, q_a, q_b, 0) + get_mismatch_score(t_a, t_b, t_b, q_a, q_b, 0);
+    };
+
+    // whether an inversion that starts with the inverted anchor start can come after
+    // the forward anchor prev at all
+    auto can_open = [](const Ranges &prev, const Ranges &start) {
+        return !prev.size() || (prev.rbegin < start.rbegin && prev.rend < start.rend
+                                    && prev.qbegin < start.qbegin && prev.qend < start.qend);
+    };
+
+    // An inversion between two forward anchors is scored with the better of two readings
+    // of the gaps around it, so the best one is the better of the best one for each of
+    // the readings. These are found separately:
+    //
+    // If the query in the gaps is inverted too, then the gap before the inversion only
+    // depends on its first anchor and the gap after it only on its last one, once both
+    // forward anchors are known. So the inverted anchors between them are chained like
+    // forward anchors are, with one table that has an entry per anchor. This is
+    // chain_between().
+    //
+    // If the query in the gaps is not inverted, then both gaps depend on the first and on
+    // the last anchor of the inversion, but the gap before it does not depend on the
+    // forward anchor after it, and the gap after it not on the forward anchor before
+    // it. So for each first and last anchor, the best forward anchor before them is
+    // found on its own, and then the inversion is closed with each forward anchor after
+    // them. This is chain_from_start().
+    using BestInv = std::pair<ChainScore, std::vector<size_t>>;
+
+    // The tables of chain_between(), with an entry per inverted anchor between the two
+    // forward anchors: the bases that are trimmed off its start if it is the first one of
+    // the inversion, the score up to it if it is the first one, the best score up to it
+    // if it is not, and for that score the anchor before it and whether that anchor is
+    // the first one
+    struct PairTable {
+        std::vector<SOffset> start_trim;
+        std::vector<ChainScore> start_score;
+        std::vector<ChainScore> ext_score;
+        std::vector<size_t> ext_last;
+        std::vector<char> ext_from_start;
+    };
+
+    // The inversions between the forward anchors i and j: the ones of a single anchor,
+    // with both readings, and the ones of more anchors if the query in the gaps is
+    // inverted too. best has the best score of a chain up to j so far. If one of these
+    // scores higher, it is replaced by that score and the anchors of the inversion, from
+    // its last one to its first one
+    auto chain_between = [&](size_t i, size_t j, PairTable &table, BestInv &best) {
+        const Ranges &prev = *dp_table[i].it;
+        const Ranges &next = *dp_table[j].it;
+        if (prev.qend >= next.qbegin)
+            return;
+
+        const size_t lo = num_inv[i + 1];
+        const size_t m = num_inv[j] - lo;
+        const bool next_empty = !next.size();
+        const ChainScore prev_score = dp_table[i].chain_score;
+        const ChainScore next_score = get_overlap_score(next, next.size(), next.rend);
+
+        auto &[start_trims, start_scores, ext_scores, ext_lasts, ext_from_starts] = table;
+        start_trims.resize(m);
+        start_scores.resize(m);
+        ext_scores.resize(m);
+        ext_lasts.resize(m);
+        ext_from_starts.resize(m);
+
+        // the last anchor of the best inversion of more than one anchor, the one before
+        // it and whether that one is the first
+        size_t best_end = npos;
+        size_t best_pred = npos;
+        bool best_pred_start = false;
+        auto check = [&](ChainScore score, size_t end, size_t pred, bool pred_start) {
+            if (score > best.first) {
+                best.first = score;
+                best_end = end;
+                best_pred = pred;
+                best_pred_start = pred_start;
+            }
+        };
+
+        for (size_t x = 0; x < m; ++x) {
+            const Ranges &r = inv_range(lo + x);
+            const SOffset len = r.size();
+
+            // what compute_invs() trims off its start if it is the first anchor of the
+            // inversion, and off its end if it is the last one
+            const SOffset start_trim = std::max<SOffset>({ prev.rend - r.rbegin, r.qend - next.qbegin, 0 });
+            const SOffset end_trim = std::max<SOffset>({ prev.qend - r.qbegin, r.rend - next.rbegin, 0 });
+
+            // the query has to advance from the first anchor to the forward anchor after
+            // the inversion, and the target from the last one
+            const bool can_start = can_open(prev, r)
+                                    && (next_empty || (r.qend < next.qend && r.qbegin < next.qbegin));
+            const bool can_end = (next_empty || (r.rbegin < next.rbegin && r.rend < next.rend))
+                                    && end_trim < len;
+
+            start_trims[x] = start_trim;
+            start_scores[x] = ScoreModel::ninf_s;
+            ext_scores[x] = ScoreModel::ninf_s;
+            ext_lasts[x] = npos;
+            ext_from_starts[x] = false;
+
+            if (can_start) {
+                const ChainScore unclosed = prev_score + get_inv_score.operator()<true>(r.qbegin, r.qend);
+
+                // an inversion of this anchor alone
+                if (can_end && start_trim + end_trim < len) {
+                    Hop hop;
+                    hop.start = inv_pos[lo + x];
+                    hop.prev = i;
+                    hop.unclosed = unclosed;
+                    update(inv_pos[lo + x], j, &hop);
+                    if (hop.valid && hop.score > best.first) {
+                        best.first = hop.score;
+                        best.second.assign(1, inv_pos[lo + x]);
+                        best_end = npos;
+                    }
+                }
+
+                // the first anchor of an inversion of more anchors: what is left of it,
+                // and the gap before it, of which the query is the one between it and
+                // the forward anchor after the inversion
+                if (start_trim < len) {
+                    start_scores[x] = unclosed
+                        + get_overlap_score(r, len - start_trim, r.rend)
+                        + get_gap_mm_score(prev.rend, r.rbegin + start_trim, r.qend - start_trim, next.qbegin);
+                }
+            }
+
+            // the gap after it if it is the last anchor, of which the query is the one
+            // between the forward anchor before the inversion and it
+            const ChainScore close_score = !can_end ? ScoreModel::ninf_s
+                : get_gap_mm_score(r.rend - end_trim, next.rbegin, prev.qend, r.qbegin + end_trim) + next_score;
+
+            for (size_t a = 0; a < x; ++a) {
+                if (start_scores[a] <= ScoreModel::ninf_s && ext_scores[a] <= ScoreModel::ninf_s)
+                    continue;
+
+                // if the query of prev reaches a, then a is trimmed there, so the
+                // inversion has to end at a
+                const Ranges &range_a = inv_range(lo + a);
+                if (prev.qend >= range_a.qbegin)
+                    continue;
+
+                const ChainScore hop_score = get_inv_hop_score(range_a, r);
+                if (hop_score <= ScoreModel::ninf_s)
+                    continue;
+
+                // what is left of the first anchor has to be in order with the one after it
+                const bool from_start = start_scores[a] > ScoreModel::ninf_s
+                                            && range_a.rbegin + start_trims[a] < r.rbegin
+                                            && range_a.qend - start_trims[a] > r.qend;
+                const bool from_ext = ext_scores[a] > ScoreModel::ninf_s;
+
+                // If this anchor is trimmed when it ends the inversion, then what is left
+                // of it depends on the anchor before it, so the inversion is closed after
+                // each of them
+                if (end_trim > 0 && can_end && r.rend - end_trim > range_a.rend && r.qbegin + end_trim < range_a.qbegin) {
+                    const SOffset inv_overlap = get_inv_overlap(range_a, r);
+                    assert(inv_overlap > end_trim);
+                    const ChainScore end_score = hop_score + close_score
+                                                    + get_overlap_score(r, inv_overlap - end_trim, r.rend - end_trim)
+                                                    - get_overlap_score(r, inv_overlap, r.rend);
+                    if (from_start)
+                        check(start_scores[a] + end_score, x, a, true);
+
+                    if (from_ext)
+                        check(ext_scores[a] + end_score, x, a, false);
+                }
+
+                if (from_start && start_scores[a] + hop_score > ext_scores[x]) {
+                    ext_scores[x] = start_scores[a] + hop_score;
+                    ext_lasts[x] = a;
+                    ext_from_starts[x] = true;
+                }
+
+                if (from_ext && ext_scores[a] + hop_score > ext_scores[x]) {
+                    ext_scores[x] = ext_scores[a] + hop_score;
+                    ext_lasts[x] = a;
+                    ext_from_starts[x] = false;
+                }
+            }
+
+            if (!end_trim && can_end && ext_scores[x] > ScoreModel::ninf_s)
+                check(ext_scores[x] + close_score, x, ext_lasts[x], ext_from_starts[x]);
+        }
+
+        if (best_end == npos)
+            return;
+
+        best.second.assign(1, inv_pos[lo + best_end]);
+        for (size_t x = best_pred; true; x = ext_lasts[x]) {
+            best.second.emplace_back(inv_pos[lo + x]);
+            if (best_pred_start)
+                break;
+
+            best_pred_start = ext_from_starts[x];
+        }
+    };
+
+    // The chain of inverted anchors that one of them, s, opens if trim bases are trimmed
+    // off its start. This is co-linear chaining from a single anchor. For the anchor
+    // that is b anchors after s in inv_pos, at b: the best score up to it, without the
+    // chain before the inversion and without s itself, the anchor before it for that
+    // score, and the anchor after s
+    struct InvRow {
+        std::vector<ChainScore> scores;
+        std::vector<size_t> last;
+        std::vector<size_t> succ;
+    };
+
+    auto get_inv_row = [&](size_t s, SOffset trim) {
+        const Ranges &start = inv_range(s);
+        const size_t m = inv_pos.size() - s;
+
+        InvRow row;
+        row.scores.assign(m, ScoreModel::ninf_s);
+        row.last.assign(m, npos);
+        row.succ.assign(m, npos);
+        row.scores[0] = get_inv_score.operator()<true>(start.qbegin, start.qend);
+
+        // something has to be left of the start for further anchors to come after it
+        if (trim >= static_cast<SOffset>(start.size()))
+            return row;
+
+        std::vector<ChainScore> from(m);
+        for (size_t b = 1; b < m; ++b) {
+            const Ranges &range_b = inv_range(s + b);
+
+            // what is left of the start has to be in order with the anchor after it
+            const bool after_start = start.rbegin + trim < range_b.rbegin && start.qend - trim > range_b.qend;
+
+            #pragma omp parallel for num_threads(num_threads) schedule(static) if(b >= 512)
+            for (size_t a = 0; a < b; ++a) {
+                from[a] = ScoreModel::ninf_s;
+                if (row.scores[a] <= ScoreModel::ninf_s || (!a && !after_start))
+                    continue;
+
+                ChainScore hop_score = get_inv_hop_score(inv_range(s + a), range_b);
+                if (hop_score > ScoreModel::ninf_s)
+                    from[a] = row.scores[a] + hop_score;
+            }
+
+            for (size_t a = 0; a < b; ++a) {
+                if (from[a] > row.scores[b]) {
+                    row.scores[b] = from[a];
+                    row.last[b] = a;
+                    row.succ[b] = a ? row.succ[a] : b;
+                }
+            }
+        }
+
+        return row;
+    };
+
+    // The inversions of more than one anchor that the inverted anchor at the position
+    // s_pos of the table opens, if the query in the gaps around them is not inverted.
+    // All forward anchors that they can come after are before s_pos, so their scores are
+    // final. If a forward anchor before or after the inversion trims it, then the gaps
+    // do depend on both forward anchors, so these are scored one by one, with both
+    // readings
+    auto chain_from_start = [&](size_t s_pos) {
+        const size_t s = num_inv[s_pos];
+        const size_t m = inv_pos.size() - s;
+        const Ranges &start = *dp_table[s_pos].it;
+        const SOffset start_len = start.size();
+
+        // the forward anchors before and after s_pos
+        const size_t f_split = s_pos - s;
+        if (m < 2 || !f_split)
+            return;
+
+        // the chains from s, for every number of bases that a forward anchor trims off it
+        std::map<SOffset, InvRow> rows;
+        rows.emplace(0, get_inv_row(s, 0));
+        for (size_t f = 0; f < fwd_pos.size(); ++f) {
+            const Ranges &r = *dp_table[fwd_pos[f]].it;
+            SOffset trim = f < f_split ? r.rend - start.rbegin : start.qend - r.qbegin;
+            if (trim > 0 && trim < start_len && !rows.count(trim))
+                rows.emplace(trim, get_inv_row(s, trim));
+        }
+
+        const InvRow &row = rows.at(0);
+
+        // For each anchor that the inversion can end with: the best score of a chain up
+        // to a forward anchor that does not trim the inversion, with the gap after it,
+        // that anchor, and the forward anchors before the inversion that do trim it
+        std::vector<ChainScore> open_scores(m, ScoreModel::ninf_s);
+        std::vector<size_t> open_prevs(m, npos);
+        std::vector<std::vector<size_t>> trimming_prevs(m);
+
+        #pragma omp parallel for num_threads(num_threads) schedule(dynamic, 16)
+        for (size_t b = 1; b < m; ++b) {
+            if (row.scores[b] <= ScoreModel::ninf_s)
+                continue;
+
+            const Ranges &end = inv_range(s + b);
+            for (size_t f = 0; f < f_split; ++f) {
+                const size_t p_pos = fwd_pos[f];
+                const Ranges &prev = *dp_table[p_pos].it;
+                if (dp_table[p_pos].chain_score <= ScoreModel::ninf_s || prev.qend >= end.qend)
+                    continue;
+
+                if (prev.rend > start.rbegin || prev.qend > end.qbegin) {
+                    if (can_open(prev, start) && prev.rend - start.rbegin < start_len)
+                        trimming_prevs[b].emplace_back(p_pos);
+
+                    continue;
+                }
+
+                ChainScore score = dp_table[p_pos].chain_score
+                                    + get_gap_mm_score(prev.rend, start.rbegin, prev.qend, end.qbegin);
+                if (score > open_scores[b]) {
+                    open_scores[b] = score;
+                    open_prevs[b] = p_pos;
+                }
+            }
+        }
+
+        const ChainScore start_score = get_overlap_score(start, start_len, start.rend);
+
+        #pragma omp parallel for num_threads(num_threads) schedule(dynamic, 16)
+        for (size_t f = f_split; f < fwd_pos.size(); ++f) {
+            const size_t n_pos = fwd_pos[f];
+            const Ranges &next = *dp_table[n_pos].it;
+            const bool next_empty = !next.size();
+
+            // the query has to advance from the start to the forward anchor after it
+            if (!next_empty && (start.qend >= next.qend || start.qbegin >= next.qbegin))
+                continue;
+
+            const SOffset next_start_trim = std::max<SOffset>(start.qend - next.qbegin, 0);
+            if (next_start_trim >= start_len)
+                continue;
+
+            const ChainScore next_score = get_overlap_score(next, next.size(), next.rend);
+
+            // the best inversion, the forward anchor before it, and the anchors of the
+            // inversion: the last one, the one before it and the chain that this is from
+            ChainScore best_score = dp_table[n_pos].chain_score;
+            size_t best_prev = npos;
+            size_t best_end = npos;
+            size_t best_pred = npos;
+            const InvRow *best_row = nullptr;
+
+            // closes the inversion after the anchor b, which comes after the anchor a in
+            // the chain of row_a, with both readings
+            auto close = [&](size_t p_pos, const InvRow &row_a, size_t a, size_t b, ChainScore unclosed) {
+                Hop hop;
+                hop.start = s_pos;
+                hop.prev = p_pos;
+                hop.unclosed = unclosed;
+                hop.start_succ = inv_pos[s + (a ? row_a.succ[a] : b)];
+                hop.end_pred = inv_pos[s + a];
+                update(inv_pos[s + b], n_pos, &hop);
+                if (hop.valid && hop.score > best_score) {
+                    best_score = hop.score;
+                    best_prev = p_pos;
+                    best_end = b;
+                    best_pred = a;
+                    best_row = &row_a;
+                }
+            };
+
+            // an inversion after a forward anchor that trims it, or before one that does
+            auto close_trimmed = [&](size_t p_pos, size_t b, SOffset next_end_trim) {
+                const Ranges &prev = *dp_table[p_pos].it;
+                const Ranges &end = inv_range(s + b);
+                const ChainScore prev_score = dp_table[p_pos].chain_score;
+                if (prev_score <= ScoreModel::ninf_s || !can_open(prev, start) || prev.qend >= next.qbegin)
+                    return;
+
+                const SOffset start_trim = std::max<SOffset>({ prev.rend - start.rbegin, next_start_trim, 0 });
+                const SOffset end_trim = std::max<SOffset>({ prev.qend - end.qbegin, next_end_trim, 0 });
+                if (start_trim >= start_len || end_trim >= static_cast<SOffset>(end.size()))
+                    return;
+
+                const InvRow &row_t = rows.at(start_trim);
+                if (!end_trim) {
+                    if (row_t.scores[b] > ScoreModel::ninf_s)
+                        close(p_pos, row_t, row_t.last[b], b, prev_score + row_t.scores[b]);
+
+                    return;
+                }
+
+                // what is left of the last anchor depends on the anchor before it, so
+                // close the inversion after each of them
+                for (size_t a = 0; a < b; ++a) {
+                    if (row_t.scores[a] <= ScoreModel::ninf_s)
+                        continue;
+
+                    const Ranges &range_a = inv_range(s + a);
+                    if (prev.qend >= range_a.qbegin)
+                        continue;
+
+                    if (!a && (start.rbegin + start_trim >= end.rbegin || start.qend - start_trim <= end.qend))
+                        continue;
+
+                    ChainScore hop_score = get_inv_hop_score(range_a, end);
+                    if (hop_score > ScoreModel::ninf_s)
+                        close(p_pos, row_t, a, b, prev_score + row_t.scores[a] + hop_score);
+                }
+            };
+
+            const size_t m_next = num_inv[n_pos] - s;
+            for (size_t b = 1; b < m_next; ++b) {
+                if (row.scores[b] <= ScoreModel::ninf_s)
+                    continue;
+
+                // the target has to advance from the end to the forward anchor after it
+                const Ranges &end = inv_range(s + b);
+                if (!next_empty && (end.rbegin >= next.rbegin || end.rend >= next.rend))
+                    continue;
+
+                const SOffset next_end_trim = std::max<SOffset>(end.rend - next.rbegin, 0);
+                if (next_start_trim > 0 || next_end_trim > 0) {
+                    for (size_t g = 0; g < f_split; ++g) {
+                        close_trimmed(fwd_pos[g], b, next_end_trim);
+                    }
+
+                    continue;
+                }
+
+                if (open_scores[b] > ScoreModel::ninf_s) {
+                    ChainScore score = open_scores[b] + row.scores[b] + start_score
+                                        + get_gap_mm_score(end.rend, next.rbegin, start.qend, next.qbegin)
+                                        + next_score;
+                    if (score > best_score) {
+                        best_score = score;
+                        best_prev = open_prevs[b];
+                        best_end = b;
+                        best_pred = row.last[b];
+                        best_row = &row;
+                    }
+                }
+
+                for (size_t p_pos : trimming_prevs[b]) {
+                    close_trimmed(p_pos, b, 0);
+                }
+            }
+
+            if (best_end == npos)
+                continue;
+
+            dp_table[n_pos].chain_score = best_score;
+            preds[n_pos].last = best_prev;
+            preds[n_pos].inv.assign(1, inv_pos[s + best_end]);
+            for (size_t x = best_pred; x; x = best_row->last[x]) {
+                preds[n_pos].inv.emplace_back(inv_pos[s + x]);
+            }
+
+            preds[n_pos].inv.emplace_back(s_pos);
+        }
+    };
+
+    // All anchors that an anchor can come after are before it in the table. So when it
+    // is the turn of a forward anchor i, its score is final, and a hop from i to j only
+    // changes what is kept for j, so the hops from i are done in parallel. When it is
+    // the turn of an inverted anchor, the scores of all forward anchors that an
+    // inversion that it opens can come after are final
     ProgressBar progress_bar(size * (size - 1) / 2, "Chaining", std::cerr, !show_progress);
     for (size_t i = 0; i < size; ++i) {
         progress_bar += size - (i + 1);
-        if (is_inv(i) || dp_table[i].chain_score <= ScoreModel::ninf_s)
+        if (is_inv(i)) {
+            if (chain_inversions)
+                chain_from_start(i);
+
+            continue;
+        }
+
+        if (dp_table[i].chain_score <= ScoreModel::ninf_s)
             continue;
 
-        InvChains inv_chains;
-        inv_chains.scanned = i + 1;
+        #pragma omp parallel num_threads(num_threads)
+        {
+            PairTable table;
 
-        // #pragma omp parallel for num_threads(nthreads) schedule(dynamic, 16)
-        std::ignore = nthreads;
-        for (size_t j = i + 1; j < size; ++j) {
-            if (is_inv(j))
-                continue;
+            #pragma omp for schedule(dynamic, 16)
+            for (size_t j = i + 1; j < size; ++j) {
+                if (is_inv(j))
+                    continue;
 
-            Hop hop;
-            update(i, j, &hop);
-            if (hop.valid && hop.score > dp_table[j].chain_score) {
-                dp_table[j].chain_score = hop.score;
-                preds[j].last = i;
-                preds[j].inv.clear();
-            }
-
-            // an inversion between i and j
-            if (chain_inversions && num_inv[j] > num_inv[i + 1]) {
-                extend_inv_chains(inv_chains, i, j);
-                auto [inv_score, inv] = close_inversion(inv_chains, i, j);
-                if (inv_score > dp_table[j].chain_score) {
-                    dp_table[j].chain_score = inv_score;
+                Hop hop;
+                update(i, j, &hop);
+                if (hop.valid && hop.score > dp_table[j].chain_score) {
+                    dp_table[j].chain_score = hop.score;
                     preds[j].last = i;
-                    preds[j].inv = std::move(inv);
+                    preds[j].inv.clear();
+                }
+
+                // an inversion between i and j
+                if (chain_inversions && num_inv[j] > num_inv[i + 1]) {
+                    BestInv best(dp_table[j].chain_score, {});
+                    chain_between(i, j, table, best);
+                    if (!best.second.empty()) {
+                        dp_table[j].chain_score = best.first;
+                        preds[j].last = i;
+                        preds[j].inv = std::move(best.second);
+                    }
                 }
             }
         }
@@ -1097,22 +1356,34 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
             if (last == npos)
                 continue;
 
-            ChainScore score = ScoreModel::ninf_s;
+            Hop hop;
             if (inv.empty()) {
-                Hop hop;
                 update(last, i, &hop);
-                assert(hop.valid);
-                score = hop.score;
             } else {
-                InvChains inv_chains;
-                inv_chains.scanned = last + 1;
-                extend_inv_chains(inv_chains, last, i);
-                auto [inv_score, inv_again] = close_inversion(inv_chains, last, i);
-                assert(inv_again == inv);
-                score = inv_score;
+                hop.start = inv.back();
+                hop.prev = last;
+                hop.unclosed = dp_table[last].chain_score
+                                + get_inv_score.operator()<true>(dp_table[hop.start].it->qbegin,
+                                                                 dp_table[hop.start].it->qend);
+                for (size_t k = inv.size() - 1; k > 0; --k) {
+                    ChainScore hop_score = get_inv_hop_score(*dp_table[inv[k]].it, *dp_table[inv[k - 1]].it);
+                    assert(hop_score > ScoreModel::ninf_s);
+                    hop.unclosed += hop_score;
+                }
+
+                if (inv.size() > 1) {
+                    hop.start_succ = inv[inv.size() - 2];
+                    hop.end_pred = inv[1];
+                }
+
+                update(inv.front(), i, &hop);
             }
 
-            assert(score == dp_table[i].chain_score);
+            // the scores are added up in another order here, so they are only the same
+            // up to rounding
+            assert(hop.valid);
+            assert(std::abs(hop.score - dp_table[i].chain_score)
+                    <= 1e-6L * std::max({ 1.0L, std::abs(hop.score), std::abs(dp_table[i].chain_score) }));
 #endif
         }
     }
