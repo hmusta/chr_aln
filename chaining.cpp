@@ -510,6 +510,13 @@ chain_ranges_impl(const SeqIndex &target_idx,
         size_t start_succ = ChainTableElem::npos;
         size_t end_pred = ChainTableElem::npos;
 
+        // The hops along the inversion were scored with this start and prev. They are
+        // only valid if what is left of start and of i, once prev has trimmed them, is
+        // in order with the anchors next to them in the inversion, so this is not
+        // checked again when the inversion is closed. Then start_succ is not needed, and
+        // end_pred only if prev trims the end of i
+        bool inner_checked = false;
+
         // whether j can follow i at all, the score of the chain up to j (the unclosed one
         // if j extends an inversion), and the closed estimate if j extends an inversion
         bool valid = false;
@@ -681,30 +688,12 @@ chain_ranges_impl(const SeqIndex &target_idx,
                                                      ranges, i_prev, i_start, i_end);
                 assert(query_rc_w_1.empty());
 
-                // for reference
-                // // add this to rbegin, subtract this from qend
-                // Offset start_target_trim = std::max<SOffset>(ti_1 + target_w_1.size() - best_chain[i].rbegin, 0);
-
-                // // subtract this from qend, add this to rbegin
-                // Offset start_query_trim = std::max<SOffset>(best_chain[i].qend - qi_2, 0);
-
-                // Offset start_prefix_trim = std::max(start_target_trim, start_query_trim);
-
-                // // add this to qbegin, subtract this from rend
-                // Offset end_query_trim = std::max<SOffset>(qi_1 + query_w_1.size() - best_chain[j - 1].qbegin, 0);
-
-                // // subtract this from rend, add this to qbegin
-                // Offset end_target_trim = std::max<SOffset>(best_chain[j - 1].rend - ti_2, 0);
-
-                // Offset end_suffix_trim = std::max(end_query_trim, end_target_trim);
-
-                Offset start_target_trim = std::max<SOffset>(t_begin + target_w_1.size() - ranges[i_start].rbegin, 0);
-                Offset start_query_trim = 0; // unknown at this point
-                Offset start_prefix_trim = std::max(start_target_trim, start_query_trim);
-
-                Offset end_query_trim = std::max<SOffset>(q_begin + query_w_1.size() - ranges[i_end].qbegin, 0);
-                Offset end_target_trim = 0; // unknown at this point;
-                Offset end_suffix_trim = std::max(end_query_trim, end_target_trim);
+                // compute_invs() only trims an inversion where the forward anchor before it
+                // overlaps it: the start of its first anchor, which that anchor overlaps
+                // in the target, and the end of its last anchor, which it overlaps in the
+                // query. Neither depends on the forward anchor after the inversion
+                Offset start_prefix_trim = std::max<SOffset>(t_begin + target_w_1.size() - ranges[i_start].rbegin, 0);
+                Offset end_suffix_trim = std::max<SOffset>(q_begin + query_w_1.size() - ranges[i_end].qbegin, 0);
 
                 if (i_start != i_end) {
                     if (start_prefix_trim >= ranges[i_start].size())
@@ -834,40 +823,12 @@ chain_ranges_impl(const SeqIndex &target_idx,
                 assert(q_begin_open == query_w_1.data() - query.data());
                 assert(t_begin_open == target_w_1.data() - target.data());
 
-                auto [ql_2, query_w_2, query_rc_w_2, target_w_2, mum_length_2, q_begin_close, t_begin_close, close_overlap]
-                    = extract_gap_seqs_switch<true>(target, query, query_rc,
-                                                    ranges,
-                                                    i_prev,
-                                                    i_start,
-                                                    i_end,
-                                                    i_next);
-                assert(q_begin_close == query_rc_w_2.data() - query.data());
-                assert(t_begin_close == target_w_2.data() - target.data());
-
-                // for reference
-                // // add this to rbegin, subtract this from qend
-                // Offset start_target_trim = std::max<SOffset>(ti_1 + target_w_1.size() - best_chain[i].rbegin, 0);
-
-                // // subtract this from qend, add this to rbegin
-                // Offset start_query_trim = std::max<SOffset>(best_chain[i].qend - qi_2, 0);
-
-                // Offset start_prefix_trim = std::max(start_target_trim, start_query_trim);
-
-                // // add this to qbegin, subtract this from rend
-                // Offset end_query_trim = std::max<SOffset>(qi_1 + query_w_1.size() - best_chain[j - 1].qbegin, 0);
-
-                // // subtract this from rend, add this to qbegin
-                // Offset end_target_trim = std::max<SOffset>(best_chain[j - 1].rend - ti_2, 0);
-
-                // Offset end_suffix_trim = std::max(end_query_trim, end_target_trim);
-
-                Offset start_target_trim = std::max<SOffset>(t_begin_open + target_w_1.size() - ranges[i_start].rbegin, 0);
-                Offset start_query_trim = std::max<SOffset>(ranges[i_start].qend - q_begin_close, 0);
-                Offset start_prefix_trim = std::max(start_target_trim, start_query_trim);
-
-                Offset end_query_trim = std::max<SOffset>(q_begin_open + query_w_1.size() - ranges[i_end].qbegin, 0);
-                Offset end_target_trim = std::max<SOffset>(ranges[i_end].rend - t_begin_close, 0);
-                Offset end_suffix_trim = std::max(end_query_trim, end_target_trim);
+                // compute_invs() trims the inversion where the forward anchor before it
+                // overlaps it: the start of its first anchor, which that anchor overlaps
+                // in the target, and the end of its last anchor, which it overlaps in the
+                // query
+                Offset start_prefix_trim = std::max<SOffset>(t_begin_open + target_w_1.size() - ranges[i_start].rbegin, 0);
+                Offset end_suffix_trim = std::max<SOffset>(q_begin_open + query_w_1.size() - ranges[i_end].qbegin, 0);
 
                 // the seed before i_end in the inversion
                 size_t i_end_pred = i_start;
@@ -879,51 +840,58 @@ chain_ranges_impl(const SeqIndex &target_idx,
                     if (end_suffix_trim >= ranges[i_end].size())
                         return 0;
 
-                    // these next checks ensure that begin and end coordinates advance after trimming
-                    size_t i_start_succ = i_end;
-                    if (hop && hop->start_succ != ChainTableElem::npos) {
-                        assert(hop->end_pred != ChainTableElem::npos);
-                        i_start_succ = dp_table[hop->start_succ].it - ranges.begin();
-                        i_end_pred = dp_table[hop->end_pred].it - ranges.begin();
+                    if (hop && hop->inner_checked) {
+                        if (end_suffix_trim > 0) {
+                            assert(hop->end_pred != ChainTableElem::npos);
+                            i_end_pred = dp_table[hop->end_pred].it - ranges.begin();
+                        }
                     } else {
-                        // compute a backtrace to get the indices from i_start to i_end
-                        std::vector<size_t> bt;
-                        size_t dp_i_cur = i;
-                        bool cur_inv = ext_inv_a;
-                        size_t i_cur = dp_table[dp_i_cur].it - ranges.begin();
-                        assert(i_cur == i_end);
-                        while (i_cur != i_start) {
-                            const auto &cur = dp_table[dp_i_cur];
-                            dp_i_cur = cur_inv ? cur.last_inv_ext : cur.last_ext;
-                            cur_inv = cur_inv ? cur.last_inv_ext_from_inv : cur.last_ext_from_inv;
-                            assert(dp_i_cur < dp_table.size());
+                        // these next checks ensure that begin and end coordinates advance after trimming
+                        size_t i_start_succ = i_end;
+                        if (hop && hop->start_succ != ChainTableElem::npos) {
+                            assert(hop->end_pred != ChainTableElem::npos);
+                            i_start_succ = dp_table[hop->start_succ].it - ranges.begin();
+                            i_end_pred = dp_table[hop->end_pred].it - ranges.begin();
+                        } else {
+                            // compute a backtrace to get the indices from i_start to i_end
+                            std::vector<size_t> bt;
+                            size_t dp_i_cur = i;
+                            bool cur_inv = ext_inv_a;
+                            size_t i_cur = dp_table[dp_i_cur].it - ranges.begin();
+                            assert(i_cur == i_end);
+                            while (i_cur != i_start) {
+                                const auto &cur = dp_table[dp_i_cur];
+                                dp_i_cur = cur_inv ? cur.last_inv_ext : cur.last_ext;
+                                cur_inv = cur_inv ? cur.last_inv_ext_from_inv : cur.last_ext_from_inv;
+                                assert(dp_i_cur < dp_table.size());
 
-                            i_cur = dp_table[dp_i_cur].it - ranges.begin();
-                            assert(i_cur < ranges.size());
+                                i_cur = dp_table[dp_i_cur].it - ranges.begin();
+                                assert(i_cur < ranges.size());
 
-                            if (i_cur != i_start)
-                                bt.emplace_back(i_cur);
+                                if (i_cur != i_start)
+                                    bt.emplace_back(i_cur);
+                            }
+
+                            if (!bt.empty()) {
+                                i_start_succ = bt.back();
+                                i_end_pred = bt.front();
+                            }
                         }
 
-                        if (!bt.empty()) {
-                            i_start_succ = bt.back();
-                            i_end_pred = bt.front();
-                        }
+                        if (ranges[i_start].rbegin + static_cast<SOffset>(start_prefix_trim) >= ranges[i_start_succ].rbegin)
+                            return 0;
+
+                        if (ranges[i_end].rend - static_cast<SOffset>(end_suffix_trim) <= ranges[i_end_pred].rend)
+                            return 0;
+
+                        assert(ranges[i_end].qbegin < ranges[i_end_pred].qbegin);
+                        if (ranges[i_end].qbegin + static_cast<SOffset>(end_suffix_trim) >= ranges[i_end_pred].qbegin)
+                            return 0;
+
+                        assert(ranges[i_start].qend > ranges[i_start_succ].qend);
+                        if (ranges[i_start].qend - static_cast<SOffset>(start_prefix_trim) <= ranges[i_start_succ].qend)
+                            return 0;
                     }
-
-                    if (ranges[i_start].rbegin + static_cast<SOffset>(start_prefix_trim) >= ranges[i_start_succ].rbegin)
-                        return 0;
-
-                    if (ranges[i_end].rend - static_cast<SOffset>(end_suffix_trim) <= ranges[i_end_pred].rend)
-                        return 0;
-
-                    assert(ranges[i_end].qbegin < ranges[i_end_pred].qbegin);
-                    if (ranges[i_end].qbegin + static_cast<SOffset>(end_suffix_trim) >= ranges[i_end_pred].qbegin)
-                        return 0;
-
-                    assert(ranges[i_start].qend > ranges[i_start_succ].qend);
-                    if (ranges[i_start].qend - static_cast<SOffset>(start_prefix_trim) <= ranges[i_start_succ].qend)
-                        return 0;
                 } else {
                     if (start_prefix_trim + end_suffix_trim >= ranges[i_start].size())
                         return 0;
@@ -931,8 +899,6 @@ chain_ranges_impl(const SeqIndex &target_idx,
 
                 assert(overlap >= 0);
                 assert(mum_length_b == 0 || overlap > 0);
-                assert(close_overlap >= 0);
-                assert(mum_length_b == 0 || close_overlap > 0);
 
                 // compute_invs() trims start_prefix_trim bases off the start of the opening
                 // seed and end_suffix_trim bases off the end of the closing seed, so score
@@ -942,9 +908,20 @@ chain_ranges_impl(const SeqIndex &target_idx,
                 SOffset t_inv_end = ranges[i_end].rend - static_cast<SOffset>(end_suffix_trim);
                 SOffset q_inv_begin = ranges[i_end].qbegin + static_cast<SOffset>(end_suffix_trim);
                 assert(t_begin_open <= t_inv_begin);
-                assert(t_inv_end <= ranges[i_next].rbegin);
                 assert(q_begin_open <= q_inv_begin);
-                assert(q_inv_end <= ranges[i_next].qbegin);
+
+                // The forward anchor after the inversion can overlap what is left of it
+                // too: its last anchor in the target, and its first anchor in the query.
+                // The inversion is not trimmed for that. compute_invs() trims the start of
+                // the forward anchor instead, so only the rest of it is added to the chain
+                SOffset next_prefix_trim = std::max<SOffset>({ t_inv_end - rbegin_b, q_inv_end - qbegin_b, 0 });
+                SOffset close_overlap = mum_length_b - next_prefix_trim;
+                if (mum_length_b > 0 && close_overlap <= 0)
+                    return 0;
+
+                assert(close_overlap >= 0);
+                assert(t_inv_end <= rbegin_b + next_prefix_trim);
+                assert(q_inv_end <= qbegin_b + next_prefix_trim);
 
                 // the bases left in the opening seed
                 SOffset overlap_trim = (i_start != i_end ? ranges[i_start].rend : t_inv_end) - t_inv_begin;
@@ -967,14 +944,15 @@ chain_ranges_impl(const SeqIndex &target_idx,
                                             - get_overlap_score(*it_a, close_overlap_inv, rend_a);
                 }
 
-                // forward seeds are never trimmed, so the next one is scored in full
-                ChainScore close_overlap_score_adj = get_overlap_score(ranges[i_next], close_overlap, ranges[i_next].rend);
+                // what is left of the forward seed after the inversion
+                ChainScore close_overlap_score_adj = get_overlap_score(ranges[i_next], close_overlap, rend_b);
 
                 SOffset t_end_open = t_inv_begin + overlap_trim;
                 SOffset q_end_open_1 = q_inv_begin + overlap_trim;
 
-                SOffset t_end_close = t_begin_close + target_w_2.size() + close_overlap;
-                SOffset q_end_close_2 = q_begin_close + query_rc_w_2.size() + close_overlap;
+                // the gaps before the forward seed end where what is left of it begins
+                SOffset t_end_close = rend_b;
+                SOffset q_end_close_2 = qend_b;
 
                 // the query between the forward seeds and the inversion is not inverted
                 ChainScore open_gap_score_fw = get_gap_score(t_begin_open, t_end_open, q_begin_open, q_end_open_1, overlap_trim)
@@ -984,7 +962,7 @@ chain_ranges_impl(const SeqIndex &target_idx,
 
                 // the query between the forward seeds and the inversion is inverted too
                 SOffset q_begin_open_2 = q_inv_end;
-                SOffset q_end_open_2 = ranges[i_next].qbegin + overlap_trim;
+                SOffset q_end_open_2 = qbegin_b + next_prefix_trim + overlap_trim;
                 ChainScore open_gap_score_bw = get_gap_score(t_begin_open, t_end_open, q_begin_open_2, q_end_open_2, overlap_trim)
                         + get_mismatch_score(t_begin_open, t_end_open - overlap_trim, t_end_open, q_begin_open_2, q_end_open_2, overlap_trim);
 
@@ -1077,12 +1055,15 @@ chain_ranges_impl(const SeqIndex &target_idx,
     };
 
     // What an inversion scores when it is closed depends on the forward anchor prev
-    // before it, on its first two anchors start and start_succ, on its last two anchors
-    // and on the forward anchor after it, so no way to get to an anchor in an inversion
-    // can be dropped before that last anchor is known without risking the best chain.
-    // Here each anchor in an inversion keeps all of them, one for every prev, start and
-    // start_succ that it can be reached with, and the inversion is extended and closed
-    // from each. Every hop is scored by update().
+    // before it, on its first anchor start, on its last anchor and on the forward anchor
+    // after it, so no way to get to an anchor in an inversion can be dropped before that
+    // last anchor is known without risking the best chain. Here each anchor in an
+    // inversion keeps one for every prev and start that it can be reached with, and the
+    // inversion is extended and closed from each. Every hop is scored by update().
+    //
+    // Only prev trims the anchors of an inversion. The forward anchor after it is
+    // trimmed where it overlaps the inversion, so how the inversion is trimmed is known
+    // before it is closed.
     //
     // inv_lookback limits this. An anchor in an inversion then only keeps these for the
     // (prev, start) pairs of which prev, and so also start, is among the inv_lookback
@@ -1106,21 +1087,28 @@ chain_ranges_impl(const SeqIndex &target_idx,
         };
         std::vector<Pred> preds(size);
 
-        // A way to get to an anchor in an inversion, for one prev, start and start_succ.
-        // froms has the anchors of the inversion that this anchor can be extended from,
-        // each with the unclosed score that this gives, and last is the one with the
-        // best unclosed score. Extending the inversion further only depends on that
-        // best score, but closing it also depends on the anchor before, so all are kept.
-        // For start itself, start_succ and the anchor before are npos
+        // A way to get to an anchor in an inversion, for one prev and start. unclosed is
+        // the best unclosed score that it can be reached with, and last is the anchor of
+        // the inversion that it is extended from for that score, or npos for start
+        // itself. Extending the inversion and closing it only depend on that score,
+        // unless prev overlaps the anchor in the query. The end of the anchor is then
+        // trimmed when the inversion is closed, and what is left of it depends on the
+        // anchor before it. For that case, froms has all anchors that it can be extended
+        // from, each with the unclosed score that this gives
         struct State {
             std::vector<std::pair<size_t, ChainScore>> froms;
             ChainScore unclosed = ScoreModel::ninf_s;
             size_t last = npos;
         };
 
-        // prev, start, start_succ. An anchor has these for the pairs that it looks back at
-        using Key = std::tuple<size_t, size_t, size_t>;
+        // prev, start. An anchor has a state for each pair that it looks back at
+        using Key = std::pair<size_t, size_t>;
         std::vector<std::map<Key, State>> states(size);
+
+        // whether the forward anchor prev trims the end of the anchor j of an inversion
+        auto trims_end = [&](size_t prev, size_t j) {
+            return dp_table[prev].it->qend > dp_table[j].it->qbegin;
+        };
 
         // the best way to get to an anchor with any other pair, and the anchor of the
         // inversion that it is extended from there
@@ -1134,10 +1122,12 @@ chain_ranges_impl(const SeqIndex &target_idx,
         // j can be reached from the anchor from of the same inversion with this score.
         // Only what is kept for j changes here
         auto add_state = [&](size_t j, const Key &key, size_t from, ChainScore unclosed) {
-            assert(std::get<0>(key) < j);
-            if (j - std::get<0>(key) <= inv_lookback) {
+            assert(key.first < j);
+            if (j - key.first <= inv_lookback) {
                 State &state = states[j][key];
-                state.froms.emplace_back(from, unclosed);
+                if (from != npos && trims_end(key.first, j))
+                    state.froms.emplace_back(from, unclosed);
+
                 if (unclosed > state.unclosed) {
                     state.unclosed = unclosed;
                     state.last = from;
@@ -1187,7 +1177,7 @@ chain_ranges_impl(const SeqIndex &target_idx,
                     }
 
                     // j opens an inversion after i
-                    add_state(j, Key(i, j, npos), npos,
+                    add_state(j, Key(i, j), npos,
                               dp_table[i].chain_score
                                 + get_inv_score.operator()<true>(dp_table[j].it->qbegin,
                                                                  dp_table[j].it->qend));
@@ -1201,14 +1191,13 @@ chain_ranges_impl(const SeqIndex &target_idx,
             std::vector<std::pair<const Key*, const State*>> kept;
             ChainScore best_unclosed = ScoreModel::ninf_s;
             for (const auto &[key, state] : states[i]) {
-                assert(std::get<0>(key) < std::get<1>(key) && std::get<1>(key) <= i);
+                assert(key.first < key.second && key.second <= i);
                 kept.emplace_back(&key, &state);
                 best_unclosed = std::max(best_unclosed, state.unclosed);
             }
 
             State far_state;
             if (far[i].unclosed > best_unclosed) {
-                far_state.froms.emplace_back(far[i].from, far[i].unclosed);
                 far_state.unclosed = far[i].unclosed;
                 far_state.last = far[i].from;
                 kept.emplace_back(&far[i].key, &far_state);
@@ -1222,7 +1211,7 @@ chain_ranges_impl(const SeqIndex &target_idx,
                 for (const auto &[key_ptr, state_ptr] : kept) {
                     const Key &key = *key_ptr;
                     const State &state = *state_ptr;
-                    const auto &[prev, start, start_succ] = key;
+                    const auto &[prev, start] = key;
 
                     if (is_inv(j)) {
                         // extend the inversion
@@ -1234,21 +1223,21 @@ chain_ranges_impl(const SeqIndex &target_idx,
                         if (!hop.valid)
                             continue;
 
-                        add_state(j, Key(prev, start, i == start ? j : start_succ), i, hop.score);
+                        add_state(j, key, i, hop.score);
                         continue;
                     }
 
-                    // close the inversion after i, for each anchor that can be before i in it
-                    for (const auto &[from, unclosed] : state.froms) {
+                    // close the inversion after i, which was extended from the anchor from
+                    auto close = [&](size_t from, ChainScore unclosed) {
                         Hop hop;
                         hop.start = start;
                         hop.prev = prev;
                         hop.unclosed = unclosed;
-                        hop.start_succ = start_succ;
+                        hop.inner_checked = true;
                         hop.end_pred = from;
                         update(i, j, ScoreModel::ninf_s, &hop);
                         if (!hop.valid || hop.score <= dp_table[j].chain_score)
-                            continue;
+                            return;
 
                         dp_table[j].chain_score = hop.score;
                         preds[j].last = prev;
@@ -1257,12 +1246,21 @@ chain_ranges_impl(const SeqIndex &target_idx,
                         inv.assign(1, i);
                         if (i != start) {
                             // the anchors between start and i are all reached with the
-                            // same prev, start and start_succ
+                            // same prev and start
                             for (size_t k = from; k != start; k = get_last(k, key)) {
                                 inv.emplace_back(k);
                             }
 
                             inv.emplace_back(start);
+                        }
+                    };
+
+                    if (state.froms.empty()) {
+                        close(state.last, state.unclosed);
+                    } else {
+                        // the end of i is trimmed, so try each anchor that can be before it
+                        for (const auto &[from, unclosed] : state.froms) {
+                            close(from, unclosed);
                         }
                     }
                 }
@@ -2099,38 +2097,32 @@ compute_invs(std::string_view target,
             assert(ti_1 == best_chain[i - 1].rend);
             assert(qi_1 == best_chain[i - 1].qend);
 
-            auto [ql_2, query_w_2, query_rc_w_2, target_w_2, mum_length_2, qi_2, ti_2, eml_2]
-                = extract_gap_seqs_switch<true>(target, query, query_rc,
-                                                best_chain,
-                                                i - 1, i, j - 1, j);
-            assert(ql_2);
-            assert(ti_2 + static_cast<SOffset>(target_w_2.size()) == best_chain[j].rbegin);
-            assert(qi_2 + static_cast<SOffset>(query_rc_w_2.size()) == best_chain[j].qbegin);
+            // The forward anchor before the inversion overlaps the start of its first
+            // anchor in the target and the end of its last anchor in the query, so
+            // these are trimmed there. Add this to rbegin, subtract it from qend
+            Offset start_prefix_trim = std::max<SOffset>(ti_1 + target_w_1.size() - best_chain[i].rbegin, 0);
 
-            // add this to rbegin, subtract this from qend
-            Offset start_target_trim = std::max<SOffset>(ti_1 + target_w_1.size() - best_chain[i].rbegin, 0);
-
-            // subtract this from qend, add this to rbegin
-            Offset start_query_trim = std::max<SOffset>(best_chain[i].qend - qi_2, 0);
-
-            Offset start_prefix_trim = std::max(start_target_trim, start_query_trim);
-
-            // add this to qbegin, subtract this from rend
-            Offset end_query_trim = std::max<SOffset>(qi_1 + query_w_1.size() - best_chain[j - 1].qbegin, 0);
-
-            // subtract this from rend, add this to qbegin
-            Offset end_target_trim = std::max<SOffset>(best_chain[j - 1].rend - ti_2, 0);
-
-            Offset end_suffix_trim = std::max(end_query_trim, end_target_trim);
+            // subtract this from rend, add it to qbegin
+            Offset end_suffix_trim = std::max<SOffset>(qi_1 + query_w_1.size() - best_chain[j - 1].qbegin, 0);
 
             assert(best_chain[i].check_equal(target, query, query_rc));
             assert(best_chain[j - 1].check_equal(target, query, query_rc));
+            assert(best_chain[j].check_equal(target, query, query_rc));
 
             best_chain[i].trim_prefix(start_prefix_trim);
             assert(best_chain[i].check_equal(target, query, query_rc));
 
             best_chain[j - 1].trim_suffix(end_suffix_trim);
             assert(best_chain[j - 1].check_equal(target, query, query_rc));
+
+            // The forward anchor after the inversion overlaps what is left of its last
+            // anchor in the target and of its first anchor in the query. The inversion
+            // is not trimmed for that, the start of the forward anchor is
+            Offset next_prefix_trim = std::max<SOffset>({ best_chain[j - 1].rend - best_chain[j].rbegin,
+                                                          best_chain[i].qend - best_chain[j].qbegin,
+                                                          0 });
+            best_chain[j].trim_prefix(next_prefix_trim);
+            assert(best_chain[j].check_equal(target, query, query_rc));
         }
     }
 

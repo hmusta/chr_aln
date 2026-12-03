@@ -672,9 +672,9 @@ TEST(ChainingTest, ReseedTwoSeedInv) {
 
 // The chain only has a piece from the middle of an inversion, and a forward stretch that
 // it doesn't have either follows the inversion. The seed for that stretch reaches one
-// base into the inversion, in the target and in the query, so the reverse-complement
-// seeds that reseeding adds have to be trimmed there.
-TEST(ChainingTest, ReseedTrimsInvBeforeForwardSeed) {
+// base into the inversion, in the target and in the query. The reverse-complement seeds
+// that reseeding adds stay whole, and the forward seed is trimmed there.
+TEST(ChainingTest, ReseedTrimsForwardSeedAfterInv) {
     std::string shared_prefix = "TTTAGGATTGCAGATGATTTTGCTTTTAGTTATATTTTCCACACACTGTCCAGAATTACC";
     std::string middle = "AGATGTTATACACAAAATGTCGAGCAGACTTCACTTGAGAAAACATTCTTTCTCAGGATTGCTGTGACGTGTAGGAGTATGAGCATAGCAGCATAGATGTTATACACAAAATGTCGAGCAGACTTCACTTGAGAAAACATTCTTTCTCAGGATTGCTGTGACGTGTAGGAGTATGAGCATAGCAGCAT";
     std::string shared_forward = "GGCATCGTTACGCTAGGATCCAATGCGTACGATTGCACCGTTAGCATGCAAGTCCGATAC";
@@ -708,11 +708,11 @@ TEST(ChainingTest, ReseedTrimsInvBeforeForwardSeed) {
     ASSERT_EQ(target[inv_end - 1], query[inv_end - 1]);
     ASSERT_NE(target[inv_end - 2], query[inv_end - 2]);
 
-    // what reseeding should add: the two seeds of the inversion without the base that
-    // the forward seed takes from each of them, and the forward seed
-    Ranges inv_first(inv_begin + 1, inv_begin + split, false, inv_end - split, inv_end - 1, true);
-    Ranges inv_second(inv_begin + split + 1, inv_end - 1, false, inv_begin + 1, inv_end - split - 1, true);
-    Ranges forward(inv_end - 1, suffix_begin, false, inv_end - 1, suffix_begin, false);
+    // what reseeding should add: the two seeds of the inversion, and the forward seed
+    // without the base that it shares with each of them
+    Ranges inv_first(inv_begin, inv_begin + split, false, inv_end - split, inv_end, true);
+    Ranges inv_second(inv_begin + split + 1, inv_end, false, inv_begin, inv_end - split - 1, true);
+    Ranges forward(inv_end, suffix_begin, false, inv_end, suffix_begin, false);
 
     std::vector<Ranges> chain { begin, prefix, inv_piece, suffix, end };
     for (const auto &range : chain) {
@@ -735,13 +735,15 @@ TEST(ChainingTest, ReseedTrimsInvBeforeForwardSeed) {
         EXPECT_TRUE(range.check_equal(target, query, query_rc)) << range;
     }
 
-    // each seed of the inversion is trimmed once: the opening seed at its start, which
-    // overlaps the forward seed in the query, and the closing seed at its end, which
-    // overlaps it in the target
-    EXPECT_EQ(1, chain[2].left_trim);
+    // The forward seed overlaps the opening seed in the query and the closing seed in
+    // the target, by one base each, so one base is trimmed off its start. The seeds of
+    // the inversion are not trimmed
+    EXPECT_EQ(0, chain[2].left_trim);
     EXPECT_EQ(0, chain[2].right_trim);
     EXPECT_EQ(0, chain[3].left_trim);
-    EXPECT_EQ(1, chain[3].right_trim);
+    EXPECT_EQ(0, chain[3].right_trim);
+    EXPECT_EQ(1, chain[4].left_trim);
+    EXPECT_EQ(0, chain[4].right_trim);
 
     size_t n = chain.size();
     EXPECT_EQ(std::vector<size_t>({ n, n, 2, 2, n, n, n }), inv_starts);
