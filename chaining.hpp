@@ -206,9 +206,7 @@ extract_gap_seqs_switch(std::string_view target,
     SOffset inv_latest_qend;
     SOffset query_begin;
 
-    // If the forward anchor before the inversion overlaps it, that anchor takes
-    // priority. The one after it does too here, but compute_invs() trims that one, so
-    // in a chain that it has trimmed there is no such overlap
+    // if there's an overlap, forward takes priority
     if constexpr (!is_close) {
         if (i_next < ranges.size()) {
             const auto& [rbegin_next, rend_next, rorientation_next, qbegin_next, qend_next, qorientation_next, left_trim_next,
@@ -274,13 +272,9 @@ extract_gap_seqs_switch(std::string_view target,
 // with any other pair, it only keeps the one with the best unclosed score, which is
 // used if it is better than all of the others. With 0, that best one is all there is.
 // With the number of anchors, which is what the default stands for, all pairs are
-// kept. This gives the best chain, but the run time can then grow with the fourth power
-// of the number of anchors, or the fifth if forward anchors overlap the inversions after
-// them in the query, and the memory with the third power of it. With anything less, the
-// chain can score lower.
-//
-// Anchors of the chain can overlap. compute_invs() trims them around inversions, and the
-// chain is scored as it is after that
+// kept. This gives the best chain, but the run time can then grow with the sixth power
+// of the number of anchors, and the memory with the square of it. With anything less,
+// the chain can score lower
 std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_idx,
                                                    const SeqIndex &query_idx,
                                                    const SeqIndex &query_rc_idx,
@@ -334,12 +328,6 @@ std::pair<Diag, Diag> compute_diag(const std::string& target,
                                    const std::vector<size_t>& inv_starts,
                                    const std::vector<size_t>& inv_ends);
 
-// For each anchor of best_chain that is in an inversion, finds the first and the last
-// anchor of that inversion, and trims the anchors around each inversion so that they
-// don't overlap in the target or in the query. Where the forward anchor before an
-// inversion overlaps it, the inversion is trimmed: the start of its first anchor for the
-// target, the end of its last anchor for the query. Where the forward anchor after it
-// overlaps what is left, the start of that forward anchor is trimmed
 std::pair<std::vector<size_t>, std::vector<size_t>>
 compute_invs(std::string_view target,
              std::string_view query,
