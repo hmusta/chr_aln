@@ -1832,10 +1832,11 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         }
 
         {
-            ProgressBar progress_bar(fwd_pos.size() , "Chaining without inversions", std::cerr, !show_progress);
-            for (size_t j : fwd_pos) {
+            ProgressBar progress_bar(fwd_pos.size() * (fwd_pos.size() - 1) / 2, "Chaining without inversions", std::cerr, !show_progress);
+            for (size_t fwd_i = 0; fwd_i < fwd_pos.size(); ++fwd_i) {
+                size_t j = fwd_pos[fwd_i];
                 chain_to(j, false);
-                ++progress_bar;
+                progress_bar += fwd_i + 1;
             }
         }
 
