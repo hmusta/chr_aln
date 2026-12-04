@@ -157,25 +157,24 @@ std::pair<std::vector<double>, double> generate_mismatch_scores(const ScoreModel
         long double sf_est = std::exp2(l2sf_est);
         long double diff_sf = std::abs(sf - sf_est);
 
-        long double nmm_diff = nmismatches - est_mismatches[n - 1];
-        long double diff_nmm = std::abs(nmm_diff - c2);
-
-        long double total_diff = diff_sf + diff_nmm;
-
         if (print) {
+            long double nmm_diff = nmismatches - est_mismatches[n - 1];
+            long double diff_nmm = std::abs(nmm_diff - c2);
+            // long double total_diff = diff_sf + diff_nmm;
+
             long double gap_len = n - k;
             std::cerr << "n: " << n << "\t n-k: " << gap_len
-                        << "\test. nmismatches: " << est_mismatches[n]
-                        << "\test. sub rate: " << (est_mismatches[n] + 1) / (n + 1)
-                        << "\terr rate: " << std::exp(lsub_rate)
+                        << "\test. #mm: " << est_mismatches[n]
+                        << "\test. sub rate: " << est_mismatches[n] / n
+                        // << "\terr rate: " << std::exp(lsub_rate)
                         // << "\tpmf: " << pmf << "," << pmf_est
                         // << "\tcmf: " << cmf
                         // << "\tsf: " << sf << "," << sf_est
                         << "\t|delta(sf)|: " << diff_sf
                         << "\t|delta(nmm)|: " << diff_nmm
-                        << "\ttot_diff: " << total_diff
+                        // << "\ttot_diff: " << total_diff
                         // << "\t|tot p - 1|: " << p_diff
-                        << "\tetol: " << 2 * etol
+                        // << "\tetol: " << 2 * etol
                         // << "\tXapprox: " << x_approx * gap_len
                         // << "\tneg P(I): " << l2_1mpi * gap_len
                         // << "\trest: " << std::log2(pmf) - lsub_rate_c * min_len / M_LN2
