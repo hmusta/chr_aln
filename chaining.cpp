@@ -1822,8 +1822,11 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         }
     };
 
-    // the best chains without inversions, for min_scores. Then everything starts over
-    if (chain_inversions && !inv_pos.empty()) {
+    // The best chains without inversions, for min_scores. Then everything starts over,
+    // other than for the forward anchors before the first inverted one. No chain up to
+    // one of these can have an inversion, so what was found for them is final
+    const bool chained_without_inv = chain_inversions && !inv_pos.empty();
+    if (chained_without_inv) {
         std::cerr << "Initial chaining without inversions" << std::endl;
 
         std::vector<ChainScore> init_scores(fwd_pos.size());
@@ -1849,9 +1852,11 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
             const size_t last = preds[fwd_pos[f]].last;
             fwd_preds[f] = last != npos ? last - num_inv[last] : npos;
 
-            dp_table[fwd_pos[f]].chain_score = init_scores[f];
-            preds[fwd_pos[f]] = Pred();
-            max_fwd_scores[f] = ScoreModel::ninf_s;
+            if (num_inv[fwd_pos[f]]) {
+                dp_table[fwd_pos[f]].chain_score = init_scores[f];
+                preds[fwd_pos[f]] = Pred();
+                max_fwd_scores[f] = ScoreModel::ninf_s;
+            }
         }
     }
 
@@ -1864,7 +1869,9 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
     for (size_t i = 0; i < size; ++i) {
         progress_bar += size - (i + 1);
         if (!is_inv(i)) {
-            chain_to(i, chain_inversions);
+            // without an inverted anchor before it, it has its score already
+            if (!chained_without_inv || num_inv[i])
+                chain_to(i, chain_inversions);
         } else if (chain_inversions) {
             chain_from_start(i);
         }
