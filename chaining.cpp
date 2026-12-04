@@ -282,6 +282,29 @@ long double ChainScoreModel::get_match_score_logodds(const SeqIndex &idx, std::s
     return m * seq.size() + idx.get_entropy(seq);
 }
 
+struct ChainTableElem {
+    using It = typename std::vector<Ranges>::const_iterator;
+
+    ChainTableElem(ChainScore cs, It i) : chain_score(cs), it(i) {}
+
+    // the best score of a chain that ends at this anchor. Only forward anchors have one
+    ChainScore chain_score;
+
+    It it;
+
+    // the forward anchor before this one in that chain
+    size_t last = nidx;
+
+    // the anchors of the inversion right before this one in that chain, from its last one
+    // to its first one, if there is an inversion there. last is then the forward anchor
+    // before the inversion
+    std::vector<size_t> inv;
+};
+
+inline bool operator<(const ChainTableElem &a, const ChainTableElem &b) {
+    return *a.it < *b.it;
+}
+
 
 void print_chain(std::ostream &out,
                  std::string_view theader,
@@ -483,11 +506,11 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
     // anchor, then start_succ is the anchor after start in it and end_pred the one
     // before i
     struct Hop {
-        size_t start = ChainTableElem::npos;
-        size_t prev = ChainTableElem::npos;
+        size_t start = nidx;
+        size_t prev = nidx;
         ChainScore unclosed = 0;
-        size_t start_succ = ChainTableElem::npos;
-        size_t end_pred = ChainTableElem::npos;
+        size_t start_succ = nidx;
+        size_t end_pred = nidx;
 
         // whether j can follow i, and the score of the chain up to j then. If j is an
         // inverted anchor after a forward one, this is the score of an inversion that
@@ -683,8 +706,8 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
                         return 0;
 
                     // these next checks ensure that begin and end coordinates advance after trimming
-                    assert(hop->start_succ != ChainTableElem::npos);
-                    assert(hop->end_pred != ChainTableElem::npos);
+                    assert(hop->start_succ != nidx);
+                    assert(hop->end_pred != nidx);
                     size_t i_start_succ = dp_table[hop->start_succ].it - ranges.begin();
                     i_end_pred = dp_table[hop->end_pred].it - ranges.begin();
                     if (ranges[i_start].rbegin + static_cast<SOffset>(start_prefix_trim) >= ranges[i_start_succ].rbegin)
@@ -787,7 +810,7 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         return update_inv(hop->start, hop->prev, hop->unclosed);
     };
 
-    const size_t npos = ChainTableElem::npos;
+    const size_t npos = nidx;
     const size_t size = dp_table.size();
     auto is_inv = [&](size_t i) { return dp_table[i].it->qorientation; };
 
@@ -841,7 +864,7 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         // anchor and all forward anchors after it
         ChainScore min_score = ScoreModel::ninf_s;
         ChainScore min_next_floor = ScoreModel::ninf_s;
-        size_t pred = ChainTableElem::npos;
+        size_t pred = nidx;
 
         // There is a better minimum once the scores of the forward anchors before an
         // anchor are final. The hops of the chain without inversions score the same
@@ -856,7 +879,7 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
 
         // while the inversions that an inverted anchor opens are chained: the last
         // anchor of this one's chain without inversions that is before that anchor
-        size_t ancestor = ChainTableElem::npos;
+        size_t ancestor = nidx;
     };
 
     std::vector<InvAnchor> inv_anchors;
@@ -1248,7 +1271,7 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
     // the least score that the forward anchor f has in the end, if ancestor is an anchor
     // before it in its chain without inversions of which the score is final
     auto get_min_score = [&](size_t f, size_t ancestor) {
-        return fwd_anchors[f].min_score + (ancestor != ChainTableElem::npos ? fwd_anchors[ancestor].best_gain : 0);
+        return fwd_anchors[f].min_score + (ancestor != nidx ? fwd_anchors[ancestor].best_gain : 0);
     };
 
     // The chain of inverted anchors that one of them, s, opens if trim bases are trimmed

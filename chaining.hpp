@@ -5,23 +5,16 @@
 #include "cigar.hpp"
 #include "offset_vector.hpp"
 
-#include <algorithm>
 #include <functional>
-#include <numbers>
-#include <numeric>
 #include <ostream>
 #include <string>
 #include <string_view>
 #include <tuple>
 #include <utility>
-#include <variant>
-#include <mutex>
 #include <vector>
 
 #include <cassert>
-#include <cmath>
 #include <cstddef>
-#include <cstdint>
 
 void print_chain(std::ostream &out,
                  std::string_view theader,
@@ -30,30 +23,6 @@ void print_chain(std::ostream &out,
                  std::string_view query,
                  const std::vector<Ranges> &chain,
                  ChainScore chain_score);
-
-struct ChainTableElem {
-    static constexpr size_t npos = std::numeric_limits<size_t>::max() / 2;
-    using It = typename std::vector<Ranges>::const_iterator;
-
-    ChainTableElem(ChainScore cs, It i) : chain_score(cs), it(i) {}
-
-    // the best score of a chain that ends at this anchor. Only forward anchors have one
-    ChainScore chain_score;
-
-    It it;
-
-    // the forward anchor before this one in that chain
-    size_t last = npos;
-
-    // the anchors of the inversion right before this one in that chain, from its last one
-    // to its first one, if there is an inversion there. last is then the forward anchor
-    // before the inversion
-    std::vector<size_t> inv;
-};
-
-inline bool operator<(const ChainTableElem &a, const ChainTableElem &b) {
-    return *a.it < *b.it;
-}
 
 
 std::tuple<bool, std::string_view, std::string_view, SOffset, SOffset, SOffset, SOffset>
@@ -72,8 +41,8 @@ extract_gap_seqs_switch(std::string_view target,
                         size_t i_prev,
                         size_t i_start,
                         size_t i_end,
-                        size_t i_next = ChainTableElem::npos) {
-    if (i_next == ChainTableElem::npos)
+                        size_t i_next = nidx) {
+    if (i_next == nidx)
         i_next = ranges.size();
 
     assert(i_prev < ranges.size());

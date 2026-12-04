@@ -3,6 +3,7 @@
 #include <limits>
 #include <type_traits>
 
+#include <cstddef>
 #include <cstdint>
 
 using Offset = uint64_t;
@@ -25,3 +26,5 @@ constexpr Diag max_diag = std::numeric_limits<Diag>::max() / 4;
 constexpr Diag max_diag_width = max_diag - min_diag;
 
 using UDiag = std::make_unsigned_t<Diag>;
+
+static constexpr size_t nidx = std::numeric_limits<size_t>::max() / 2;
