@@ -882,7 +882,7 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         // anchor of this one's chain without inversions that is before that anchor
         size_t ancestor = nidx;
 
-        // For chaining without inversions, see chain_forward_to(): what all of the
+        // For the hops between forward anchors, see try_forward_hops(): what all of the
         // anchor scores, its diagonal, and the unanchored baseline of the target and of
         // the query where it begins and where it ends
         ChainScore score = 0;
@@ -1944,16 +1944,18 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
     MaxTree<ChainScore> tree_t(use_trees ? fwd_anchors.size() : 0);
     MaxTree2D<ChainScore> tree_q(leaf_of_qend_rank);
 
-    // the forward anchor at the position j of the table, after the best forward anchor
-    // before it
-    auto chain_forward_to = [&](size_t j) {
+    // Looks up the best hop to the forward anchor at the position j of the table from a
+    // forward anchor before it, and gives j its score if that is more than j has. The
+    // trees have the forward anchors before j of which the score is final
+    auto try_forward_hops = [&](size_t j) {
         const size_t f_j = j - num_inv[j];
         const FwdAnchor &to = fwd_anchors[f_j];
         const Ranges &next = *dp_table[j].it;
 
         // tries j after the forward anchor f. If j is not trimmed for it, then the hop
         // does not score more than bound. Of the hops with the best score, the one
-        // from the nearest anchor is kept
+        // from the nearest anchor is kept. A hop does not replace an inversion that
+        // scores the same
         auto try_hop = [&](size_t f, ChainScore bound) {
             const size_t i = fwd_anchors[f].pos;
             if (dp_table[i].chain_score <= ScoreModel::ninf_s)
@@ -1968,7 +1970,8 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
             std::ignore = bound;
 
             if (hop.score > dp_table[j].chain_score
-                    || (hop.score == dp_table[j].chain_score && dp_table[j].last != nidx && i > dp_table[j].last)) {
+                    || (hop.score == dp_table[j].chain_score && dp_table[j].last != nidx && i > dp_table[j].last
+                            && dp_table[j].inv.empty())) {
                 dp_table[j].chain_score = hop.score;
                 dp_table[j].last = i;
                 dp_table[j].inv.clear();
@@ -2022,14 +2025,18 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
             assert(fwd_by_diag[leaf] < f_overlap);
             return try_leaf(leaf, value + bound_q);
         });
+    };
 
-        if (dp_table[j].chain_score > ScoreModel::ninf_s) {
-            tree_t.set(to.diag_leaf, dp_table[j].chain_score - to.base_t_end + to.window_t - gap_slope * to.diag);
-            tree_q.set(to.qend_rank, to.diag_leaf,
-                       dp_table[j].chain_score - to.base_q_end + to.window_q + gap_slope * to.diag);
+    // the score of the forward anchor at the position j of the table is final, so the
+    // forward anchors after it can look it up
+    auto add_to_trees = [&](size_t j) {
+        const FwdAnchor &anchor = fwd_anchors[j - num_inv[j]];
+        const ChainScore score = dp_table[j].chain_score;
+        if (score > ScoreModel::ninf_s) {
+            tree_t.set(anchor.diag_leaf, score - anchor.base_t_end + anchor.window_t - gap_slope * anchor.diag);
+            tree_q.set(anchor.qend_rank, anchor.diag_leaf,
+                       score - anchor.base_q_end + anchor.window_q + gap_slope * anchor.diag);
         }
-
-        set_final(j);
     };
 
     // what was found for one forward anchor that the anchor j is tried after
@@ -2042,7 +2049,9 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
     // The forward anchor at the position j of the table is tried after the forward
     // anchors before it, the nearest ones first, a block of them at a time. The scores of
     // all of them are final. Once no anchor that is left can get j above the score that
-    // it has, the rest are skipped
+    // it has, the rest are skipped. With the trees, the best hop from one of them is
+    // looked up first, and they are only gone through for the inversions between them
+    // and j
     const size_t block_size = 64;
     std::vector<PairTable> tables(num_threads);
     std::vector<Candidate> candidates(block_size);
@@ -2057,7 +2066,11 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         // forward anchor scores at most as much above it as that one does above its own,
         // since without inversions it is not better. So a hop from another anchor is
         // only tried if that anchor has gained more, by more than rounding
-        const size_t first = fwd_anchors[f_j].min_score > ScoreModel::ninf_s ? fwd_anchors[f_j].pred : npos;
+        const size_t first = !use_trees && fwd_anchors[f_j].min_score > ScoreModel::ninf_s
+                                ? fwd_anchors[f_j].pred : npos;
+        if (use_trees)
+            try_forward_hops(j);
+
         if (first != npos) {
             Hop hop;
             update(fwd_anchors[first].pos, j, &hop);
@@ -2068,7 +2081,9 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
             }
         }
 
-        auto try_hops = [&](ChainScore gain) { return first == npos || gain > fwd_anchors[first].gain + bound_slack; };
+        auto try_hops = [&](ChainScore gain) {
+            return !use_trees && (first == npos || gain > fwd_anchors[first].gain + bound_slack);
+        };
 
         for (size_t f_end = f_j; f_end > 0; ) {
             // what j has, and what it will have at least
@@ -2136,6 +2151,9 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
             f_end = f_begin;
         }
 
+        if (use_trees)
+            add_to_trees(j);
+
         set_final(j);
     };
 
@@ -2155,12 +2173,7 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         {
             ProgressBar progress_bar(fwd_anchors.size() * (fwd_anchors.size() - 1) / 2, "Chaining without inversions", std::cerr, !show_progress);
             for (size_t fwd_i = 0; fwd_i < fwd_anchors.size(); ++fwd_i) {
-                size_t j = fwd_anchors[fwd_i].pos;
-                if (use_trees) {
-                    chain_forward_to(j);
-                } else {
-                    chain_to(j, false);
-                }
+                chain_to(fwd_anchors[fwd_i].pos, false);
                 progress_bar += fwd_i;
             }
         }
@@ -2181,6 +2194,16 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
                 fwd_anchors[f].max_score = ScoreModel::ninf_s;
             }
         }
+
+        // the trees start over too, with the forward anchors that keep their scores
+        if (use_trees) {
+            tree_t = MaxTree<ChainScore>(fwd_anchors.size());
+            tree_q = MaxTree2D<ChainScore>(leaf_of_qend_rank);
+            for (const FwdAnchor &anchor : fwd_anchors) {
+                if (!num_inv[anchor.pos])
+                    add_to_trees(anchor.pos);
+            }
+        }
     }
 
     // All anchors that an anchor can come after are before it in the table. So when it
@@ -2193,14 +2216,8 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         progress_bar += size - (i + 1);
         if (!is_inv(i)) {
             // without an inverted anchor before it, it has its score already
-            if (!chained_without_inv || num_inv[i]) {
-                // without inversions at all, this is the same as the first pass
-                if (use_trees && (!chain_inversions || inv_anchors.empty())) {
-                    chain_forward_to(i);
-                } else {
-                    chain_to(i, chain_inversions);
-                }
-            }
+            if (!chained_without_inv || num_inv[i])
+                chain_to(i, chain_inversions);
         } else if (chain_inversions) {
             chain_from_start(i);
         }
