@@ -1233,7 +1233,12 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
     // which the score is final, over it and all anchors before it in its chain, and
     // get_min_score() the minimum from the anchor before f in its chain. For an anchor
     // further along, ancestors is used to keep the last anchor of its chain that is final
+    //
+    // gains has how much a forward anchor of which the score is final scores above its
+    // min_scores, and max_gains the most of that over the forward anchors up to each one
     std::vector<size_t> fwd_preds(fwd_pos.size(), ChainTableElem::npos);
+    std::vector<ChainScore> gains(fwd_pos.size(), 0);
+    std::vector<ChainScore> max_gains(fwd_pos.size(), 0);
     std::vector<ChainScore> best_gains(fwd_pos.size(), 0);
     std::vector<size_t> ancestors(fwd_pos.size(), ChainTableElem::npos);
     auto get_min_score = [&](size_t f, size_t ancestor) {
@@ -1751,11 +1756,33 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         const size_t hi = num_inv[j];
         const ChainScore next_bound = fwd_bounds[f_j];
 
+        // The forward anchor that j comes after in its best chain without inversions, if
+        // these chains have been found. The hop from it is tried first. It scores as much
+        // above min_scores of j as that anchor does above its own. A hop from any other
+        // forward anchor scores at most as much above it as that one does above its own,
+        // since without inversions it is not better. So a hop from another anchor is
+        // only tried if that anchor has gained more, by more than rounding
+        const size_t first = min_scores[f_j] > ScoreModel::ninf_s ? fwd_preds[f_j] : npos;
+        if (first != npos) {
+            Hop hop;
+            update(fwd_pos[first], j, &hop);
+            if (hop.valid && hop.score > dp_table[j].chain_score) {
+                dp_table[j].chain_score = hop.score;
+                preds[j].last = fwd_pos[first];
+                preds[j].inv.clear();
+            }
+        }
+
+        auto try_hops = [&](ChainScore gain) { return first == npos || gain > gains[first] + bound_slack; };
+
         for (size_t f_end = f_j; f_end > 0; ) {
             // what j has, and what it will have at least
             const ChainScore threshold = dp_table[j].chain_score;
             const ChainScore floor = std::max(threshold, get_min_score(f_j, fwd_preds[f_j]));
-            ChainScore rest_bound = get_hop_bound(max_fwd_scores[f_end - 1], next_bound);
+            ChainScore rest_bound = ScoreModel::ninf_s;
+            if (try_hops(max_gains[f_end - 1]))
+                rest_bound = get_hop_bound(max_fwd_scores[f_end - 1], next_bound);
+
             if (with_inversions && hi)
                 rest_bound = std::max(rest_bound, get_inv_bound(max_fwd_scores[f_end - 1], next_bound, 0, hi));
 
@@ -1776,7 +1803,7 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
                 if (prev_score <= ScoreModel::ninf_s)
                     continue;
 
-                if (get_hop_bound(prev_score, next_bound) > floor) {
+                if (f != first && try_hops(gains[f]) && get_hop_bound(prev_score, next_bound) > floor) {
                     Hop hop;
                     update(i, j, &hop);
                     assert(!hop.valid || hop.score <= get_hop_bound(prev_score, next_bound));
@@ -1817,9 +1844,11 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         max_fwd_scores[f_j] = std::max(f_j ? max_fwd_scores[f_j - 1] : ScoreModel::ninf_s,
                                        dp_table[j].chain_score);
         if (min_scores[f_j] > ScoreModel::ninf_s) {
-            best_gains[f_j] = std::max<ChainScore>(dp_table[j].chain_score - min_scores[f_j],
-                                                   fwd_preds[f_j] != npos ? best_gains[fwd_preds[f_j]] : 0);
+            gains[f_j] = dp_table[j].chain_score - min_scores[f_j];
+            best_gains[f_j] = std::max<ChainScore>(gains[f_j], fwd_preds[f_j] != npos ? best_gains[fwd_preds[f_j]] : 0);
         }
+
+        max_gains[f_j] = std::max<ChainScore>(gains[f_j], f_j ? max_gains[f_j - 1] : 0);
     };
 
     // The best chains without inversions, for min_scores. Then everything starts over,
