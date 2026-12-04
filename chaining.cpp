@@ -1078,20 +1078,182 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         }
     };
 
+    // A forward anchor j does not have to be tried after every forward anchor before it.
+    // The pair is skipped if even an upper bound on what a chain can score between the
+    // two does not get j above the score that it already has. The bounds are:
+    //
+    // No part of an anchor scores more than all of it does, plus bound_slack for rounding.
+    const ChainScore bound_slack = 1e-6L;
+    auto get_max_anchor_score = [&](const Ranges &r) -> ChainScore {
+        if (!r.size())
+            return 0;
+
+        return std::max<ChainScore>(chain_score_model.m, 0) * r.size()
+                + target_idx.get_entropy(r.get_seq_from_target(target)) + bound_slack;
+    };
+
+    // No gap between two anchors scores more than max_gap_score. The gap score itself
+    // is never positive, so this is the most that a stretch of the target or of the
+    // query can score if it is estimated to mismatch, over all stretches. Without its
+    // entropy, a stretch of some length scores at most a constant plus a slope times
+    // its length, and the entropy of a stretch is a difference of two terms, one for
+    // where it begins and one for where it ends. So the best stretch is found with one
+    // pass over the sequence
+    auto get_max_mismatch_score = [&](const SeqIndex &idx, std::string_view seq) -> ChainScore {
+        const size_t n = seq.size();
+        auto get_entropy = [&](size_t begin, size_t end) -> ChainScore {
+            return idx.get_entropy(seq.substr(begin, end - begin));
+        };
+
+        // what the first len bases score without their entropy. This only depends on len
+        auto get_base_score = [&](size_t len) -> ChainScore {
+            return chain_score_model.get_mismatch_score_logodds(idx, seq.substr(0, len)) - get_entropy(0, len);
+        };
+
+        ChainScore best = 0;
+        for (size_t len = 1; len <= std::min<size_t>(entropy_k, n); ++len) {
+            ChainScore base_score = get_base_score(len);
+            for (size_t begin = 0; begin + len <= n; ++begin) {
+                best = std::max(best, base_score + get_entropy(begin, begin + len));
+            }
+        }
+
+        if (n <= entropy_k)
+            return best;
+
+        // past the end of the table of estimates, the base score grows by slope per base
+        const ChainScore slope = chain_score_model.c2 * (chain_score_model.x - chain_score_model.m)
+                                    + chain_score_model.m;
+        const size_t table_len = chain_score_model.est_mismatches.size() > chain_score_model.min_len
+            ? chain_score_model.est_mismatches.size() - chain_score_model.min_len : 0;
+        ChainScore max_base = ScoreModel::ninf_s;
+        for (size_t len = entropy_k + 1; len <= std::min(n, std::max<size_t>(table_len, entropy_k) + 1); ++len) {
+            max_base = std::max(max_base, get_base_score(len) - slope * len);
+        }
+
+        // the stretch from begin to end, with end - begin > entropy_k, scores at most
+        // max_base + (entropy(0, end) + slope * end)
+        //          + (entropy(begin, begin + entropy_k + 1) - entropy(0, begin + entropy_k + 1) - slope * begin)
+        ChainScore best_begin = ScoreModel::ninf_s;
+        for (size_t end = entropy_k + 1; end <= n; ++end) {
+            const size_t begin = end - (entropy_k + 1);
+            const ChainScore prefix_entropy = get_entropy(0, end);
+            best_begin = std::max(best_begin, get_entropy(begin, end) - prefix_entropy - slope * begin);
+            best = std::max(best, max_base + prefix_entropy + slope * end + best_begin);
+        }
+
+        return best;
+    };
+
+    const ChainScore max_gap_score = std::max(get_max_mismatch_score(target_idx, target),
+                                              get_max_mismatch_score(query_idx, query)) + bound_slack;
+
+    // No chain of inverted anchors that ends with the anchor x scores more than
+    // inv_contents[x], whichever forward anchors are around the inversion and however
+    // they trim it. This has all of every anchor, and the gaps between them
+    std::vector<ChainScore> inv_contents(chain_inversions ? inv_pos.size() : 0);
+    for (size_t x = 0; x < inv_contents.size(); ++x) {
+        const Ranges &r = inv_range(x);
+
+        // what a chain up to the anchor a scores at most with the hop from a to x, but
+        // without what x adds
+        auto get_content = [&](size_t a, ChainScore hop_score) {
+            return inv_contents[a] + hop_score - get_overlap_score(r, get_inv_overlap(inv_range(a), r), r.rend);
+        };
+
+        ChainScore best = 0;
+        if (keep_inv_hops) {
+            for (const InvHop &hop : inv_hops[x]) {
+                best = std::max(best, get_content(hop.from, hop.score));
+            }
+        } else {
+            // the hops were not kept, so this goes through all anchors before x
+            #pragma omp parallel for num_threads(num_threads) schedule(static) reduction(max: best) if(x >= 256)
+            for (size_t a = 0; a < x; ++a) {
+                ChainScore hop_score = get_inv_hop_score(inv_range(a), r);
+                if (hop_score > ScoreModel::ninf_s)
+                    best = std::max(best, get_content(a, hop_score));
+            }
+        }
+
+        inv_contents[x] = get_max_anchor_score(r) + best;
+    }
+
+    // the most of these over a range of inverted anchors, from a table of the most over
+    // each range of which the size is a power of two
+    std::vector<std::vector<ChainScore>> inv_content_maxes(1, inv_contents);
+    for (size_t width = 2; width <= inv_contents.size(); width *= 2) {
+        auto &maxes = inv_content_maxes.emplace_back(inv_contents.size() - width + 1);
+        const auto &half = inv_content_maxes[inv_content_maxes.size() - 2];
+        for (size_t x = 0; x < maxes.size(); ++x) {
+            maxes[x] = std::max(half[x], half[x + width / 2]);
+        }
+    }
+
+    auto get_max_inv_content = [&](size_t lo, size_t hi) {
+        assert(lo < hi && hi <= inv_contents.size());
+        const size_t level = std::bit_width(hi - lo) - 1;
+        return std::max(inv_content_maxes[level][lo], inv_content_maxes[level][hi - (size_t(1) << level)]);
+    };
+
+    // what a chain can score at most from a forward anchor with the score prev_score to
+    // a forward anchor of which no part scores more than next_bound: directly, and
+    // with an inversion of the inverted anchors from lo to hi in between
+    auto get_hop_bound = [&](ChainScore prev_score, ChainScore next_bound) {
+        return prev_score + max_gap_score + next_bound;
+    };
+
+    auto get_inv_bound = [&](ChainScore prev_score, ChainScore next_bound, size_t lo, size_t hi) {
+        return prev_score + chain_score_model.inv_open_s + 2 * max_gap_score
+                + get_max_inv_content(lo, hi) + next_bound;
+    };
+
+    // for each forward anchor, the best final score of the forward anchors up to it
+    std::vector<ChainScore> max_fwd_scores(fwd_pos.size(), ScoreModel::ninf_s);
+
+    // no part of each forward anchor scores more than this
+    std::vector<ChainScore> fwd_bounds(fwd_pos.size());
+    for (size_t f = 0; f < fwd_pos.size(); ++f) {
+        fwd_bounds[f] = get_max_anchor_score(*dp_table[fwd_pos[f]].it);
+    }
+
+    // For each forward anchor, the score of the best chain up to it without inversions.
+    // These are found first. With inversions, no anchor scores less than this in the end,
+    // so whatever cannot get an anchor above it can be skipped, also before the anchors
+    // nearer to it have been tried. min_next_floors has, for each forward anchor, the
+    // least of this minus fwd_bounds over it and all forward anchors after it
+    std::vector<ChainScore> min_scores(fwd_pos.size(), ScoreModel::ninf_s);
+    std::vector<ChainScore> min_next_floors(fwd_pos.size(), ScoreModel::ninf_s);
+
+    // There is a better minimum once the scores of the forward anchors before an anchor
+    // are final. fwd_preds has the forward anchor before each one in its best chain
+    // without inversions. The hops of that chain score the same after any chain, so an
+    // anchor scores at least as much above its min_scores as each anchor before it in
+    // that chain does. best_gains has the most that this is for a forward anchor of
+    // which the score is final, over it and all anchors before it in its chain, and
+    // get_min_score() the minimum from the anchor before f in its chain. For an anchor
+    // further along, ancestors is used to keep the last anchor of its chain that is final
+    std::vector<size_t> fwd_preds(fwd_pos.size(), ChainTableElem::npos);
+    std::vector<ChainScore> best_gains(fwd_pos.size(), 0);
+    std::vector<size_t> ancestors(fwd_pos.size(), ChainTableElem::npos);
+    auto get_min_score = [&](size_t f, size_t ancestor) {
+        return min_scores[f] + (ancestor != ChainTableElem::npos ? best_gains[ancestor] : 0);
+    };
+
     // The chain of inverted anchors that one of them, s, opens if trim bases are trimmed
     // off its start. This is co-linear chaining from a single anchor. For the anchor
     // that is b anchors after s in inv_pos, at b: the best score up to it, without the
     // chain before the inversion and without s itself, the anchor before it for that
-    // score, and the anchor after s
+    // score, and the anchor after s. Only the first m anchors from s on are chained
     struct InvRow {
         std::vector<ChainScore> scores;
         std::vector<size_t> last;
         std::vector<size_t> succ;
     };
 
-    auto get_inv_row = [&](size_t s, SOffset trim) {
+    auto get_inv_row = [&](size_t s, SOffset trim, size_t m) {
         const Ranges &start = inv_range(s);
-        const size_t m = inv_pos.size() - s;
+        assert(m && s + m <= inv_pos.size());
 
         InvRow row;
         row.scores.assign(m, ScoreModel::ninf_s);
@@ -1132,13 +1294,61 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
     // do depend on both forward anchors, so these are scored one by one
     auto chain_from_start = [&](size_t s_pos) {
         const size_t s = num_inv[s_pos];
-        const size_t m = inv_pos.size() - s;
         const Ranges &start = *dp_table[s_pos].it;
         const SOffset start_len = start.size();
 
         // the forward anchors before and after s_pos
         const size_t f_split = s_pos - s;
         if (!f_split)
+            return;
+
+        // No chain scores more than this before what an inversion from s has in it, and
+        // with the gaps around it, whichever forward anchor it comes after
+        const ChainScore prev_bound = max_fwd_scores[f_split - 1] + chain_score_model.inv_open_s
+                                        + 2 * max_gap_score;
+
+        // The forward anchors after s that an inversion from s can still get above the
+        // score that they have, or will have at least. An inversion before one of them
+        // has inverted anchors before it only, and m is how many anchors from s on that
+        // is at most
+        std::vector<size_t> nexts;
+        std::vector<ChainScore> next_floors;
+        size_t m = 0;
+        ChainScore min_floor = std::numeric_limits<ChainScore>::max();
+        const ChainScore max_content = get_max_inv_content(s, inv_pos.size());
+        for (size_t f = f_split; f < fwd_pos.size(); ++f) {
+            // none of the anchors from here on
+            if (prev_bound + max_content <= min_next_floors[f])
+                break;
+
+            // the last anchor before s in the best chain without inversions up to this one
+            const size_t pred = fwd_preds[f];
+            ancestors[f] = pred == npos || pred < f_split ? pred : ancestors[pred];
+
+            const size_t n_pos = fwd_pos[f];
+            const size_t hi = num_inv[n_pos];
+            const ChainScore floor = std::max(dp_table[n_pos].chain_score, get_min_score(f, ancestors[f]))
+                                        - fwd_bounds[f];
+            if (prev_bound + get_max_inv_content(s, hi) <= floor)
+                continue;
+
+            nexts.emplace_back(f);
+            next_floors.emplace_back(floor);
+            m = std::max(m, hi - s);
+            min_floor = std::min(min_floor, floor);
+        }
+
+        if (nexts.empty())
+            return;
+
+        // The forward anchors before s that score too low for an inversion from s after
+        // them to get any of these above its score are left out. The best score of the
+        // forward anchors up to each one never goes down, so they are the first ones
+        const ChainScore prev_floor = min_floor - chain_score_model.inv_open_s - 2 * max_gap_score
+                                        - get_max_inv_content(s, s + m);
+        const size_t f_first = std::upper_bound(max_fwd_scores.begin(), max_fwd_scores.begin() + f_split, prev_floor)
+                                - max_fwd_scores.begin();
+        if (f_first == f_split)
             return;
 
         // the chains from s, for every number of bases that a forward anchor trims off it
@@ -1148,18 +1358,24 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         std::vector<uint32_t> row_of_trim(start_len, no_row);
         std::vector<SOffset> trims(1, 0);
         row_of_trim[0] = 0;
-        for (size_t f = 0; f < fwd_pos.size(); ++f) {
-            const Ranges &r = *dp_table[fwd_pos[f]].it;
-            SOffset trim = f < f_split ? r.rend - start.rbegin : start.qend - r.qbegin;
+        auto add_trim = [&](SOffset trim) {
             if (trim > 0 && trim < start_len && row_of_trim[trim] == no_row) {
                 row_of_trim[trim] = trims.size();
                 trims.emplace_back(trim);
             }
+        };
+
+        for (size_t f = f_first; f < f_split; ++f) {
+            add_trim(dp_table[fwd_pos[f]].it->rend - start.rbegin);
+        }
+
+        for (size_t f : nexts) {
+            add_trim(start.qend - dp_table[fwd_pos[f]].it->qbegin);
         }
 
         std::vector<InvRow> rows(trims.size());
         for (size_t k = 0; k < trims.size(); ++k) {
-            rows[k] = get_inv_row(s, trims[k]);
+            rows[k] = get_inv_row(s, trims[k], m);
         }
 
         auto get_row = [&](SOffset trim) -> const InvRow& {
@@ -1245,7 +1461,7 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         std::vector<std::vector<TrimmingPrev>> trimming_prevs(m);
 
         // the inversion of s alone
-        for (size_t f = 0; f < f_split; ++f) {
+        for (size_t f = f_first; f < f_split; ++f) {
             const size_t p_pos = fwd_pos[f];
             const Ranges &prev = *dp_table[p_pos].it;
             const ChainScore prev_score = dp_table[p_pos].chain_score;
@@ -1281,7 +1497,7 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
                 continue;
 
             const Ranges &end = inv_range(s + b);
-            for (size_t f = 0; f < f_split; ++f) {
+            for (size_t f = f_first; f < f_split; ++f) {
                 const size_t p_pos = fwd_pos[f];
                 const Ranges &prev = *dp_table[p_pos].it;
                 const ChainScore prev_score = dp_table[p_pos].chain_score;
@@ -1320,7 +1536,8 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         const ChainScore start_score = get_start_score(0);
 
         #pragma omp parallel for num_threads(num_threads) schedule(dynamic, 16)
-        for (size_t f = f_split; f < fwd_pos.size(); ++f) {
+        for (size_t k = 0; k < nexts.size(); ++k) {
+            const size_t f = nexts[k];
             const size_t n_pos = fwd_pos[f];
             const Ranges &next = *dp_table[n_pos].it;
             const bool next_empty = !next.size();
@@ -1334,6 +1551,10 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
                 continue;
 
             const ChainScore next_score = get_overlap_score(next, next.size(), next.rend);
+
+            // an inversion that ends with an anchor up to which no chain of inverted
+            // anchors scores more than this cannot get the forward anchor above its score
+            const ChainScore content_floor = next_floors[k] - prev_bound;
 
             // the best inversion, the forward anchor before it, and the anchors of the
             // inversion: the last one, the one before it and the chain that this is from
@@ -1354,7 +1575,8 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
 
             // the inversion of s alone, if the target advances from it to the forward
             // anchor after it
-            if (next_empty || (start.rbegin < next.rbegin && start.rend < next.rend)) {
+            if (inv_contents[s] > content_floor
+                    && (next_empty || (start.rbegin < next.rbegin && start.rend < next.rend))) {
                 auto get_close_score = [&](SOffset start_trim, SOffset end_trim) {
                     return get_gap_mm_score(start.rend - end_trim, next.rbegin, start.qend - start_trim, next.qbegin)
                             + next_score;
@@ -1375,7 +1597,7 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
                     // it that does not, and then the ones that trim it too
                     ChainScore open_score = ScoreModel::ninf_s;
                     size_t open_prev = npos;
-                    for (size_t g = 0; g < f_split; ++g) {
+                    for (size_t g = f_first; g < f_split; ++g) {
                         const size_t p_pos = fwd_pos[g];
                         const Ranges &prev = *dp_table[p_pos].it;
                         const ChainScore prev_score = dp_table[p_pos].chain_score;
@@ -1414,8 +1636,9 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
             }
 
             const size_t m_next = num_inv[n_pos] - s;
+            assert(m_next <= m);
             for (size_t b = 1; b < m_next; ++b) {
-                if (row.scores[b] <= ScoreModel::ninf_s)
+                if (row.scores[b] <= ScoreModel::ninf_s || inv_contents[s + b] <= content_floor)
                     continue;
 
                 // the target has to advance from the end to the forward anchor after it
@@ -1453,7 +1676,7 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
                 if (end_score > ScoreModel::ninf_s) {
                     ChainScore open_score = ScoreModel::ninf_s;
                     size_t open_prev = npos;
-                    for (size_t g = 0; g < f_split; ++g) {
+                    for (size_t g = f_first; g < f_split; ++g) {
                         const size_t p_pos = fwd_pos[g];
                         const Ranges &prev = *dp_table[p_pos].it;
                         const ChainScore prev_score = dp_table[p_pos].chain_score;
@@ -1509,124 +1732,6 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         }
     };
 
-    // A forward anchor j does not have to be tried after every forward anchor before it.
-    // The pair is skipped if even an upper bound on what a chain can score between the
-    // two does not get j above the score that it already has. The bounds are:
-    //
-    // No part of an anchor scores more than all of it does, plus bound_slack for rounding.
-    const ChainScore bound_slack = 1e-6L;
-    auto get_max_anchor_score = [&](const Ranges &r) -> ChainScore {
-        if (!r.size())
-            return 0;
-
-        return std::max<ChainScore>(chain_score_model.m, 0) * r.size()
-                + target_idx.get_entropy(r.get_seq_from_target(target)) + bound_slack;
-    };
-
-    // No gap between two anchors scores more than max_gap_score. The gap score itself
-    // is never positive, so this is the most that a stretch of the target or of the
-    // query can score if it is estimated to mismatch, over all stretches. Without its
-    // entropy, a stretch of some length scores at most a constant plus a slope times
-    // its length, and the entropy of a stretch is a difference of two terms, one for
-    // where it begins and one for where it ends. So the best stretch is found with one
-    // pass over the sequence
-    auto get_max_mismatch_score = [&](const SeqIndex &idx, std::string_view seq) -> ChainScore {
-        const size_t n = seq.size();
-        auto get_entropy = [&](size_t begin, size_t end) -> ChainScore {
-            return idx.get_entropy(seq.substr(begin, end - begin));
-        };
-
-        // what the first len bases score without their entropy. This only depends on len
-        auto get_base_score = [&](size_t len) -> ChainScore {
-            return chain_score_model.get_mismatch_score_logodds(idx, seq.substr(0, len)) - get_entropy(0, len);
-        };
-
-        ChainScore best = 0;
-        for (size_t len = 1; len <= std::min<size_t>(entropy_k, n); ++len) {
-            ChainScore base_score = get_base_score(len);
-            for (size_t begin = 0; begin + len <= n; ++begin) {
-                best = std::max(best, base_score + get_entropy(begin, begin + len));
-            }
-        }
-
-        if (n <= entropy_k)
-            return best;
-
-        // past the end of the table of estimates, the base score grows by slope per base
-        const ChainScore slope = chain_score_model.c2 * (chain_score_model.x - chain_score_model.m)
-                                    + chain_score_model.m;
-        const size_t table_len = chain_score_model.est_mismatches.size() > chain_score_model.min_len
-            ? chain_score_model.est_mismatches.size() - chain_score_model.min_len : 0;
-        ChainScore max_base = ScoreModel::ninf_s;
-        for (size_t len = entropy_k + 1; len <= std::min(n, std::max<size_t>(table_len, entropy_k) + 1); ++len) {
-            max_base = std::max(max_base, get_base_score(len) - slope * len);
-        }
-
-        // the stretch from begin to end, with end - begin > entropy_k, scores at most
-        // max_base + (entropy(0, end) + slope * end)
-        //          + (entropy(begin, begin + entropy_k + 1) - entropy(0, begin + entropy_k + 1) - slope * begin)
-        ChainScore best_begin = ScoreModel::ninf_s;
-        for (size_t end = entropy_k + 1; end <= n; ++end) {
-            const size_t begin = end - (entropy_k + 1);
-            const ChainScore prefix_entropy = get_entropy(0, end);
-            best_begin = std::max(best_begin, get_entropy(begin, end) - prefix_entropy - slope * begin);
-            best = std::max(best, max_base + prefix_entropy + slope * end + best_begin);
-        }
-
-        return best;
-    };
-
-    const ChainScore max_gap_score = std::max(get_max_mismatch_score(target_idx, target),
-                                              get_max_mismatch_score(query_idx, query)) + bound_slack;
-
-    // No chain of inverted anchors that ends with the anchor x scores more than
-    // inv_contents[x], whichever forward anchors are around the inversion and however
-    // they trim it. This has all of every anchor, and the gaps between them
-    std::vector<ChainScore> inv_contents(chain_inversions ? inv_pos.size() : 0);
-    for (size_t x = 0; x < inv_contents.size(); ++x) {
-        const Ranges &r = inv_range(x);
-        ChainScore best = 0;
-        for_each_inv_hop(x, 0, [](size_t) { return true; }, [&](size_t a, ChainScore hop_score) {
-            // the hop without what x adds
-            ChainScore gap_score = hop_score - get_overlap_score(r, get_inv_overlap(inv_range(a), r), r.rend);
-            best = std::max(best, inv_contents[a] + gap_score);
-        });
-
-        inv_contents[x] = get_max_anchor_score(r) + best;
-    }
-
-    // the most of these over a range of inverted anchors, from a table of the most over
-    // each range of which the size is a power of two
-    std::vector<std::vector<ChainScore>> inv_content_maxes(1, inv_contents);
-    for (size_t width = 2; width <= inv_contents.size(); width *= 2) {
-        auto &maxes = inv_content_maxes.emplace_back(inv_contents.size() - width + 1);
-        const auto &half = inv_content_maxes[inv_content_maxes.size() - 2];
-        for (size_t x = 0; x < maxes.size(); ++x) {
-            maxes[x] = std::max(half[x], half[x + width / 2]);
-        }
-    }
-
-    auto get_max_inv_content = [&](size_t lo, size_t hi) {
-        assert(lo < hi && hi <= inv_contents.size());
-        const size_t level = std::bit_width(hi - lo) - 1;
-        return std::max(inv_content_maxes[level][lo], inv_content_maxes[level][hi - (size_t(1) << level)]);
-    };
-
-    // what a chain can score at most from a forward anchor with the score prev_score to
-    // a forward anchor of which no part scores more than next_bound: directly, and
-    // with an inversion of the inverted anchors from lo to hi in between
-    auto get_hop_bound = [&](ChainScore prev_score, ChainScore next_bound) {
-        return prev_score + max_gap_score + next_bound;
-    };
-
-    auto get_inv_bound = [&](ChainScore prev_score, ChainScore next_bound, size_t lo, size_t hi) {
-        return prev_score + chain_score_model.inv_open_s + 2 * max_gap_score
-                + get_max_inv_content(lo, hi) + next_bound;
-    };
-
-    // for each forward anchor, the best final score of the forward anchors up to it
-    std::vector<ChainScore> max_fwd_scores(fwd_pos.size(), ScoreModel::ninf_s);
-
     // what was found for one forward anchor that the anchor j is tried after
     struct Candidate {
         bool improved = false;
@@ -1641,18 +1746,20 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
     const size_t block_size = 64;
     std::vector<PairTable> tables(num_threads);
     std::vector<Candidate> candidates(block_size);
-    auto chain_to = [&](size_t j) {
+    auto chain_to = [&](size_t j, bool with_inversions) {
         const size_t f_j = j - num_inv[j];
         const size_t hi = num_inv[j];
-        const ChainScore next_bound = get_max_anchor_score(*dp_table[j].it);
+        const ChainScore next_bound = fwd_bounds[f_j];
 
         for (size_t f_end = f_j; f_end > 0; ) {
+            // what j has, and what it will have at least
             const ChainScore threshold = dp_table[j].chain_score;
+            const ChainScore floor = std::max(threshold, get_min_score(f_j, fwd_preds[f_j]));
             ChainScore rest_bound = get_hop_bound(max_fwd_scores[f_end - 1], next_bound);
-            if (chain_inversions && hi)
+            if (with_inversions && hi)
                 rest_bound = std::max(rest_bound, get_inv_bound(max_fwd_scores[f_end - 1], next_bound, 0, hi));
 
-            if (rest_bound <= threshold)
+            if (rest_bound <= floor)
                 break;
 
             const size_t f_begin = f_end > block_size ? f_end - block_size : 0;
@@ -1669,7 +1776,7 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
                 if (prev_score <= ScoreModel::ninf_s)
                     continue;
 
-                if (get_hop_bound(prev_score, next_bound) > threshold) {
+                if (get_hop_bound(prev_score, next_bound) > floor) {
                     Hop hop;
                     update(i, j, &hop);
                     assert(!hop.valid || hop.score <= get_hop_bound(prev_score, next_bound));
@@ -1681,7 +1788,8 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
 
                 // an inversion between i and j
                 const size_t lo = num_inv[i + 1];
-                if (chain_inversions && hi > lo && get_inv_bound(prev_score, next_bound, lo, hi) > candidate.score) {
+                if (with_inversions && hi > lo
+                        && get_inv_bound(prev_score, next_bound, lo, hi) > std::max(candidate.score, floor)) {
                     BestInv best(candidate.score, {});
                     chain_between(i, j, tables[omp_get_thread_num()], best);
                     if (!best.second.empty()) {
@@ -1708,7 +1816,37 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
 
         max_fwd_scores[f_j] = std::max(f_j ? max_fwd_scores[f_j - 1] : ScoreModel::ninf_s,
                                        dp_table[j].chain_score);
+        if (min_scores[f_j] > ScoreModel::ninf_s) {
+            best_gains[f_j] = std::max<ChainScore>(dp_table[j].chain_score - min_scores[f_j],
+                                                   fwd_preds[f_j] != npos ? best_gains[fwd_preds[f_j]] : 0);
+        }
     };
+
+    // the best chains without inversions, for min_scores. Then everything starts over
+    if (chain_inversions && !inv_pos.empty()) {
+        std::vector<ChainScore> init_scores(fwd_pos.size());
+        for (size_t f = 0; f < fwd_pos.size(); ++f) {
+            init_scores[f] = dp_table[fwd_pos[f]].chain_score;
+        }
+
+        for (size_t j : fwd_pos) {
+            chain_to(j, false);
+        }
+
+        ChainScore floor = std::numeric_limits<ChainScore>::max();
+        for (size_t f = fwd_pos.size(); f-- > 0; ) {
+            min_scores[f] = dp_table[fwd_pos[f]].chain_score;
+            floor = std::min(floor, min_scores[f] - fwd_bounds[f]);
+            min_next_floors[f] = floor;
+
+            const size_t last = preds[fwd_pos[f]].last;
+            fwd_preds[f] = last != npos ? last - num_inv[last] : npos;
+
+            dp_table[fwd_pos[f]].chain_score = init_scores[f];
+            preds[fwd_pos[f]] = Pred();
+            max_fwd_scores[f] = ScoreModel::ninf_s;
+        }
+    }
 
     // All anchors that an anchor can come after are before it in the table. So when it
     // is the turn of a forward anchor, the scores of all forward anchors that it can
@@ -1719,7 +1857,7 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
     for (size_t i = 0; i < size; ++i) {
         progress_bar += size - (i + 1);
         if (!is_inv(i)) {
-            chain_to(i);
+            chain_to(i, chain_inversions);
         } else if (chain_inversions) {
             chain_from_start(i);
         }
