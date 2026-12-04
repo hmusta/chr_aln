@@ -241,7 +241,7 @@ int main(int argc, char** argv) {
                     //   max_gap,
                       exp_mismatch_frac_between_mum_bp,
                       check_inversions, nthreads_chaining,
-                      true /* show_progress */,
+                      verbose /* show_progress */,
                       false /* show_progress_per_chaining */,
                       verbose);
 

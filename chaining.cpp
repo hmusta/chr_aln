@@ -1856,7 +1856,8 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
     // one of these can have an inversion, so what was found for them is final
     const bool chained_without_inv = chain_inversions && !inv_pos.empty();
     if (chained_without_inv) {
-        std::cerr << "Initial chaining without inversions" << std::endl;
+        if (show_progress)
+            std::cerr << "Initial chaining without inversions" << std::endl;
 
         std::vector<ChainScore> init_scores(fwd_pos.size());
         for (size_t f = 0; f < fwd_pos.size(); ++f) {
