@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "max_tree.hpp"
 #include "monotone_diagonal_profile.hpp"
 #include "offset_vector.hpp"
 #include "readers.hpp"
@@ -440,4 +441,91 @@ TEST(ReadMummerTest, IgnoresExtraColumns) {
     MummerFixture f;
     // some MUMmer modes emit a fourth field
     EXPECT_EQ(1u, f.read("> qry\n1 3 8 extra\n").size());
+}
+
+// ----------------------------------------------------------------- MaxTree --
+
+namespace {
+
+// the leaves and values that a lookup gives, in the order in which it gives them
+using Found = std::vector<std::pair<size_t, int>>;
+
+} // namespace
+
+// Of the leaves in the range that were set, the highest one comes first. The leaf 0 is
+// outside the range and the leaf 2 was not set.
+TEST(MaxTreeTest, ForEachBestGoesFromHighestToLowest) {
+    MaxTree<int> tree(5);
+    tree.set(0, 9);
+    tree.set(1, 3);
+    tree.set(3, 7);
+    tree.set(4, 5);
+
+    std::vector<TreeRange<int>> ranges;
+    Found found;
+    tree.for_each_best(1, 5, ranges, [&](size_t leaf, int value) {
+        found.emplace_back(leaf, value);
+        return true;
+    });
+    EXPECT_EQ(Found({ { 3, 7 }, { 4, 5 }, { 1, 3 } }), found);
+}
+
+TEST(MaxTreeTest, ForEachBestStopsWhenTheCallbackReturnsFalse) {
+    MaxTree<int> tree(3);
+    tree.set(0, 1);
+    tree.set(1, 2);
+    tree.set(2, 3);
+
+    std::vector<TreeRange<int>> ranges;
+    Found found;
+    tree.for_each_best(0, 3, ranges, [&](size_t leaf, int value) {
+        found.emplace_back(leaf, value);
+        return found.size() < 2;
+    });
+    EXPECT_EQ(Found({ { 2, 3 }, { 1, 2 } }), found);
+}
+
+// Five leaves whose ranks are in another order. The first three ranks have the leaves
+// 2, 0 and 3, and of these, 2 and 0 are before the leaf 3. A leaf only comes up once it
+// was set.
+TEST(MaxTree2DTest, ForEachBestOnlyHasLeavesBeforeTheRankAndTheLeaf) {
+    MaxTree2D<int> tree({ 2, 0, 3, 1, 4 });
+    tree.set(3, 1, 9);
+    tree.set(0, 2, 7);
+    tree.set(2, 3, 8);
+    tree.set(4, 4, 1);
+
+    std::vector<TreeRange<int>> ranges;
+    Found found;
+    auto add = [&](size_t leaf, int value) {
+        found.emplace_back(leaf, value);
+        return true;
+    };
+
+    tree.for_each_best(3, 3, ranges, add);
+    EXPECT_EQ(Found({ { 2, 7 } }), found);
+
+    tree.set(1, 0, 5);
+    found.clear();
+    tree.for_each_best(3, 3, ranges, add);
+    EXPECT_EQ(Found({ { 2, 7 }, { 0, 5 } }), found);
+
+    found.clear();
+    tree.for_each_best(5, 5, ranges, add);
+    EXPECT_EQ(Found({ { 1, 9 }, { 3, 8 }, { 2, 7 }, { 0, 5 }, { 4, 1 } }), found);
+}
+
+// with one byte for each leaf
+TEST(MaxTree2DTest, LeafTypeCanBeChosen) {
+    MaxTree2D<int, uint8_t> tree({ 1, 0 });
+    tree.set(0, 1, 4);
+    tree.set(1, 0, 6);
+
+    std::vector<TreeRange<int>> ranges;
+    Found found;
+    tree.for_each_best(2, 2, ranges, [&](size_t leaf, int value) {
+        found.emplace_back(leaf, value);
+        return true;
+    });
+    EXPECT_EQ(Found({ { 0, 6 }, { 1, 4 } }), found);
 }

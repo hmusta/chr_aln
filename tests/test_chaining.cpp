@@ -891,3 +891,31 @@ TEST(ChainingTest, OverlappingInvSeedsAfterTrimmedFirstSeed) {
 
     EXPECT_EQ(std::vector<Ranges>({ prefix, inv_second, suffix }), c.chain());
 }
+
+// A forward seed that begins inside the seed before it in the target: 36 bases of the
+// target are in the query twice. The seeds before a seed are looked up by the most that
+// a hop from them can score, but not the ones that overlap it, since the seed is trimmed
+// for these. They are all tried, and here the chain needs one of them.
+TEST(ChainingTest, ForwardSeedAfterSeedItOverlapsInTarget) {
+    ChainCase c;
+    c.target = fixed_seq(5, 100);
+    Ranges first = c.forward(0, 72);
+    Ranges second = c.forward(36, 100);
+
+    EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain(false));
+    EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain());
+}
+
+// Two forward seeds with 4 more bases between them in the target than in the query. In
+// the lookup for the second seed, the start of the chain comes up before the first seed,
+// since a hop from it could score more. The hop from the first seed is the one that
+// does, so the lookup has to go on after the first one that it finds.
+TEST(ChainingTest, BestSeedBeforeIsNotTheFirstOneLookedUp) {
+    ChainCase c;
+    c.target = fixed_seq(3, 100);
+    Ranges first = c.forward(8, 32);
+    Ranges second = c.forward(36, 100);
+
+    EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain(false));
+    EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain());
+}

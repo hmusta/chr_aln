@@ -1,5 +1,6 @@
 #include "chaining.hpp"
 
+#include "max_tree.hpp"
 #include "repeat_aligner.hpp"
 
 #include <bit>
@@ -880,6 +881,30 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         // while the inversions that an inverted anchor opens are chained: the last
         // anchor of this one's chain without inversions that is before that anchor
         size_t ancestor = nidx;
+
+        // For chaining without inversions, see chain_forward_to(): what all of the
+        // anchor scores, its diagonal, and the unanchored baseline of the target and of
+        // the query where it begins and where it ends
+        ChainScore score = 0;
+        SOffset diag = 0;
+        ChainScore base_t_begin = 0;
+        ChainScore base_t_end = 0;
+        ChainScore base_q_begin = 0;
+        ChainScore base_q_end = 0;
+
+        // the most that an unanchored stretch right after the anchor scores above the
+        // baseline, in the target and in the query
+        ChainScore window_t = 0;
+        ChainScore window_q = 0;
+
+        // where the anchor is among the forward anchors in the order of their
+        // diagonals, and from where to before where the ones on its diagonal are
+        size_t diag_leaf = 0;
+        size_t diag_begin = 0;
+        size_t diag_end = 0;
+
+        // its place among the forward anchors in the order of their query ends
+        size_t qend_rank = 0;
     };
 
     std::vector<InvAnchor> inv_anchors;
@@ -1768,6 +1793,245 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         }
     };
 
+    // the score of the forward anchor at the position j of the table is final
+    auto set_final = [&](size_t j) {
+        const size_t f_j = j - num_inv[j];
+        fwd_anchors[f_j].max_score = std::max(f_j ? fwd_anchors[f_j - 1].max_score : ScoreModel::ninf_s,
+                                              dp_table[j].chain_score);
+        if (fwd_anchors[f_j].min_score > ScoreModel::ninf_s) {
+            fwd_anchors[f_j].gain = dp_table[j].chain_score - fwd_anchors[f_j].min_score;
+            fwd_anchors[f_j].best_gain = std::max<ChainScore>(fwd_anchors[f_j].gain, fwd_anchors[f_j].pred != npos ? fwd_anchors[fwd_anchors[f_j].pred].best_gain : 0);
+        }
+
+        fwd_anchors[f_j].max_gain = std::max<ChainScore>(fwd_anchors[f_j].gain, f_j ? fwd_anchors[f_j - 1].max_gain : 0);
+    };
+
+    // Chaining without inversions does not try a forward anchor after every forward
+    // anchor before it. Most of what a hop from an anchor i to an anchor j scores is
+    // something that only depends on i plus something that only depends on j:
+    //
+    // If i is on the diagonal of j or on one above it, the gap between them is shorter
+    // in the target, so the unanchored stretch that is scored is in the target. Its
+    // entropy is that of the target up to j minus that up to i, other than for the
+    // first few bases, and what it scores without its entropy is a slope times its
+    // length plus something that is never more than max_window_base. The gap cost is
+    // the gap open cost plus a slope times how far apart the two diagonals are, plus
+    // a logarithm of that, which is never negative. If i is on a diagonal below that
+    // of j, it is the same with the query.
+    //
+    // So for each of the two, the anchors are kept in a tree in the order of their
+    // diagonals, with their part of the score once it is final. The best ones for j are
+    // then looked up, highest first. Each is scored in full, and once the next one
+    // cannot score more than the best one so far, no other one can. This does not hold
+    // for the anchors that overlap j, in the target or in the query, since j is trimmed
+    // for these. They are few, and all of them are tried.
+    //
+    // An anchor on the diagonal of j or above it that ends before j in the target also
+    // ends before it in the query, and all anchors that end before j in the target have
+    // their final score when it is the turn of j. So for these, one tree is enough. An
+    // anchor on a diagonal below that of j that has its final score may be after j in
+    // the query, and there can be many of these. So for the diagonals below, the lookup
+    // is among the anchors that end before j in the query, see MaxTree2D. All of these
+    // end before j in the target.
+
+    // what the lookups in the trees work with
+    std::vector<TreeRange<ChainScore>> tree_ranges;
+
+    // the slopes and the gap open cost. The trees are only used if dropping the
+    // logarithm from the gap cost does not make it higher, and if the leaves can be
+    // numbered with what MaxTree2D numbers them with
+    const ChainScore gap_open = chain_score_model.open;
+    const ChainScore gap_slope = chain_score_model.c1;
+    const ChainScore window_slope = chain_score_model.c2 * (chain_score_model.x - chain_score_model.m)
+                                        + chain_score_model.m;
+    const bool use_trees = gap_open >= 0 && gap_slope >= 0 && chain_score_model.h >= 0
+                                && fwd_anchors.size() < MaxTree2D<ChainScore>::none;
+
+    // what an unanchored stretch of len bases scores without its entropy, as in
+    // get_mismatch_score_logodds(), and the most that this is above the slope
+    auto get_window_base = [&](size_t len) -> ChainScore {
+        const auto &est = chain_score_model.est_mismatches;
+        size_t n = len + chain_score_model.min_len - 1;
+        size_t nest_idx = std::min(n, est.size() - 1);
+        long double est_nmm = est[nest_idx] + chain_score_model.c2 * (n - nest_idx) + 1.0L;
+        long double est_nm = static_cast<long double>(len) - est_nmm;
+        return est_nmm * chain_score_model.x + est_nm * chain_score_model.m;
+    };
+
+    ChainScore max_window_base = std::numeric_limits<ChainScore>::lowest();
+    {
+        // past the end of the table of estimates, it only grows by the slope
+        const size_t table_len = std::max<size_t>(chain_score_model.est_mismatches.size(), chain_score_model.min_len)
+                                    - chain_score_model.min_len + 2;
+        for (size_t len = 1; len <= table_len; ++len) {
+            max_window_base = std::max(max_window_base, get_window_base(len) - window_slope * len);
+        }
+    }
+
+    // the entropy of the first x bases of seq with the slope times x, and how much more
+    // than this gains over a stretch that begins at x a stretch can score at most
+    auto get_base = [&](const SeqIndex &idx, std::string_view seq, size_t x) -> ChainScore {
+        return idx.get_entropy(seq.substr(0, x)) + window_slope * x;
+    };
+
+    auto get_max_window = [&](const SeqIndex &idx, std::string_view seq, size_t x) -> ChainScore {
+        // the entropy of a stretch is that of the sequence up to its end minus that up
+        // to its beginning plus something that only depends on its first bases
+        ChainScore max_first = std::numeric_limits<ChainScore>::lowest();
+        ChainScore before = idx.get_entropy(seq.substr(0, x));
+        for (size_t len = 1; len <= entropy_k + 1 && x + len <= seq.size(); ++len) {
+            max_first = std::max(max_first, idx.get_entropy(seq.substr(x, len))
+                                                - (idx.get_entropy(seq.substr(0, x + len)) - before));
+        }
+
+        // an empty stretch scores nothing
+        return std::max<ChainScore>(max_window_base + max_first, 0) + bound_slack;
+    };
+
+    // the forward anchors in the order of their diagonals, and in that of their query ends
+    std::vector<size_t> fwd_by_diag(fwd_anchors.size());
+    std::vector<std::pair<SOffset, size_t>> fwd_by_qend(fwd_anchors.size());
+    if (use_trees) {
+        #pragma omp parallel for num_threads(num_threads)
+        for (size_t f = 0; f < fwd_anchors.size(); ++f) {
+            FwdAnchor &anchor = fwd_anchors[f];
+            const Ranges &r = *dp_table[anchor.pos].it;
+            anchor.score = get_overlap_score(r, r.size(), r.rend);
+            anchor.diag = r.rend - r.qend;
+            anchor.base_t_begin = get_base(target_idx, target, r.rbegin);
+            anchor.base_t_end = get_base(target_idx, target, r.rend);
+            anchor.base_q_begin = get_base(query_idx, query, r.qbegin);
+            anchor.base_q_end = get_base(query_idx, query, r.qend);
+            anchor.window_t = get_max_window(target_idx, target, r.rend);
+            anchor.window_q = get_max_window(query_idx, query, r.qend);
+            fwd_by_diag[f] = f;
+            fwd_by_qend[f] = { r.qend, f };
+        }
+
+        std::sort(fwd_by_diag.begin(), fwd_by_diag.end(), [&](size_t a, size_t b) {
+            return std::make_pair(fwd_anchors[a].diag, a) < std::make_pair(fwd_anchors[b].diag, b);
+        });
+        std::sort(fwd_by_qend.begin(), fwd_by_qend.end());
+        for (size_t rank = 0; rank < fwd_by_qend.size(); ++rank) {
+            fwd_anchors[fwd_by_qend[rank].second].qend_rank = rank;
+        }
+
+        for (size_t begin = 0; begin < fwd_by_diag.size(); ) {
+            size_t end = begin;
+            while (end < fwd_by_diag.size()
+                    && fwd_anchors[fwd_by_diag[end]].diag == fwd_anchors[fwd_by_diag[begin]].diag) {
+                ++end;
+            }
+
+            for (size_t leaf = begin; leaf < end; ++leaf) {
+                FwdAnchor &anchor = fwd_anchors[fwd_by_diag[leaf]];
+                anchor.diag_leaf = leaf;
+                anchor.diag_begin = begin;
+                anchor.diag_end = end;
+            }
+
+            begin = end;
+        }
+    }
+
+    // the forward anchors of which the score is final, for the anchors on their
+    // diagonal or below it, and for the ones above it
+    std::vector<uint32_t> leaf_of_qend_rank(use_trees ? fwd_anchors.size() : 0);
+    for (size_t rank = 0; rank < leaf_of_qend_rank.size(); ++rank) {
+        leaf_of_qend_rank[rank] = fwd_anchors[fwd_by_qend[rank].second].diag_leaf;
+    }
+
+    MaxTree<ChainScore> tree_t(use_trees ? fwd_anchors.size() : 0);
+    MaxTree2D<ChainScore> tree_q(leaf_of_qend_rank);
+
+    // the forward anchor at the position j of the table, after the best forward anchor
+    // before it
+    auto chain_forward_to = [&](size_t j) {
+        const size_t f_j = j - num_inv[j];
+        const FwdAnchor &to = fwd_anchors[f_j];
+        const Ranges &next = *dp_table[j].it;
+
+        // tries j after the forward anchor f. If j is not trimmed for it, then the hop
+        // does not score more than bound. Of the hops with the best score, the one
+        // from the nearest anchor is kept
+        auto try_hop = [&](size_t f, ChainScore bound) {
+            const size_t i = fwd_anchors[f].pos;
+            if (dp_table[i].chain_score <= ScoreModel::ninf_s)
+                return;
+
+            Hop hop;
+            update(i, j, &hop);
+            if (!hop.valid)
+                return;
+
+            assert(hop.score <= bound || dp_table[i].it->rend > next.rbegin || dp_table[i].it->qend > next.qbegin);
+            std::ignore = bound;
+
+            if (hop.score > dp_table[j].chain_score
+                    || (hop.score == dp_table[j].chain_score && dp_table[j].last != nidx && i > dp_table[j].last)) {
+                dp_table[j].chain_score = hop.score;
+                dp_table[j].last = i;
+                dp_table[j].inv.clear();
+            }
+        };
+
+        const ChainScore no_bound = std::numeric_limits<ChainScore>::max();
+
+        // the anchors that overlap j in the target. They are right before it in the table
+        const size_t f_overlap = std::partition_point(fwd_anchors.begin(), fwd_anchors.begin() + f_j,
+                                                      [&](const FwdAnchor &anchor) {
+                                                          return dp_table[anchor.pos].it->rend <= next.rbegin;
+                                                      }) - fwd_anchors.begin();
+        for (size_t f = f_overlap; f < f_j; ++f) {
+            try_hop(f, no_bound);
+        }
+
+        // the anchors that overlap j in the query. The ones before them in the order
+        // of their query ends are the ones that end before j in the query
+        const auto qend_overlap = std::upper_bound(fwd_by_qend.begin(), fwd_by_qend.end(),
+                                                   std::make_pair(next.qbegin, std::numeric_limits<size_t>::max()));
+        for (auto it = qend_overlap; it != fwd_by_qend.end() && it->first < next.qend; ++it) {
+            if (it->second < f_overlap)
+                try_hop(it->second, no_bound);
+        }
+
+        // the anchors on the diagonal of j, the ones above it and the ones below it
+        const ChainScore tail = to.score + bound_slack;
+        const ChainScore bound_t = to.base_t_begin + gap_slope * to.diag + tail;
+        const ChainScore bound_q = to.base_q_begin - gap_slope * to.diag - gap_open + tail;
+        auto try_leaf = [&](size_t leaf, ChainScore max_score) {
+            if (max_score <= dp_table[j].chain_score)
+                return false;
+
+            if (fwd_by_diag[leaf] < f_overlap)
+                try_hop(fwd_by_diag[leaf], max_score);
+
+            return true;
+        };
+
+        auto try_best = [&](size_t begin, size_t end, ChainScore bound) {
+            tree_t.for_each_best(begin, end, tree_ranges, [&](size_t leaf, ChainScore value) {
+                return try_leaf(leaf, value + bound);
+            });
+        };
+
+        try_best(to.diag_begin, to.diag_end, bound_t);
+        try_best(to.diag_end, fwd_anchors.size(), bound_t - gap_open);
+        tree_q.for_each_best(qend_overlap - fwd_by_qend.begin(), to.diag_begin, tree_ranges,
+                             [&](size_t leaf, ChainScore value) {
+            assert(fwd_by_diag[leaf] < f_overlap);
+            return try_leaf(leaf, value + bound_q);
+        });
+
+        if (dp_table[j].chain_score > ScoreModel::ninf_s) {
+            tree_t.set(to.diag_leaf, dp_table[j].chain_score - to.base_t_end + to.window_t - gap_slope * to.diag);
+            tree_q.set(to.qend_rank, to.diag_leaf,
+                       dp_table[j].chain_score - to.base_q_end + to.window_q + gap_slope * to.diag);
+        }
+
+        set_final(j);
+    };
+
     // what was found for one forward anchor that the anchor j is tried after
     struct Candidate {
         bool improved = false;
@@ -1872,14 +2136,7 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
             f_end = f_begin;
         }
 
-        fwd_anchors[f_j].max_score = std::max(f_j ? fwd_anchors[f_j - 1].max_score : ScoreModel::ninf_s,
-                                       dp_table[j].chain_score);
-        if (fwd_anchors[f_j].min_score > ScoreModel::ninf_s) {
-            fwd_anchors[f_j].gain = dp_table[j].chain_score - fwd_anchors[f_j].min_score;
-            fwd_anchors[f_j].best_gain = std::max<ChainScore>(fwd_anchors[f_j].gain, fwd_anchors[f_j].pred != npos ? fwd_anchors[fwd_anchors[f_j].pred].best_gain : 0);
-        }
-
-        fwd_anchors[f_j].max_gain = std::max<ChainScore>(fwd_anchors[f_j].gain, f_j ? fwd_anchors[f_j - 1].max_gain : 0);
+        set_final(j);
     };
 
     // The best chains without inversions, for min_score. Then everything starts over,
@@ -1899,7 +2156,11 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
             ProgressBar progress_bar(fwd_anchors.size() * (fwd_anchors.size() - 1) / 2, "Chaining without inversions", std::cerr, !show_progress);
             for (size_t fwd_i = 0; fwd_i < fwd_anchors.size(); ++fwd_i) {
                 size_t j = fwd_anchors[fwd_i].pos;
-                chain_to(j, false);
+                if (use_trees) {
+                    chain_forward_to(j);
+                } else {
+                    chain_to(j, false);
+                }
                 progress_bar += fwd_i;
             }
         }
@@ -1932,8 +2193,14 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         progress_bar += size - (i + 1);
         if (!is_inv(i)) {
             // without an inverted anchor before it, it has its score already
-            if (!chained_without_inv || num_inv[i])
-                chain_to(i, chain_inversions);
+            if (!chained_without_inv || num_inv[i]) {
+                // without inversions at all, this is the same as the first pass
+                if (use_trees && (!chain_inversions || inv_anchors.empty())) {
+                    chain_forward_to(i);
+                } else {
+                    chain_to(i, chain_inversions);
+                }
+            }
         } else if (chain_inversions) {
             chain_from_start(i);
         }
