@@ -5,6 +5,7 @@
 #include <bit>
 
 #include <omp.h>
+#include <progress_bar.hpp>
 
 struct Mass {
     long double pmf;
@@ -280,6 +281,7 @@ long double ChainScoreModel::get_mismatch_score_logodds(const SeqIndex &idx, std
 long double ChainScoreModel::get_match_score_logodds(const SeqIndex &idx, std::string_view seq) const {
     return m * seq.size() + idx.get_entropy(seq);
 }
+
 
 void print_chain(std::ostream &out,
                  std::string_view theader,

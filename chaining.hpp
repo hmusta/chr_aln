@@ -23,9 +23,6 @@
 #include <cstddef>
 #include <cstdint>
 
-#include <omp.h>
-#include <progress_bar.hpp>
-
 void print_chain(std::ostream &out,
                  std::string_view theader,
                  std::string_view target,
@@ -34,24 +31,6 @@ void print_chain(std::ostream &out,
                  const std::vector<Ranges> &chain,
                  ChainScore chain_score);
 
-enum LastOp : uint8_t { CLIPPED, INSERT, DELETE, MATCH, MISMATCH, INVERTED };
-static_assert(sizeof(LastOp) == 1);
-
-inline char op_to_char(LastOp op) {
-    switch (op) {
-        case LastOp::CLIPPED: { return N_OP; } break;
-        case LastOp::INSERT: { return QUERY_CONSUME_OP; } break;
-        case LastOp::DELETE: { return TARGET_CONSUME_OP; } break;
-        case LastOp::MATCH: { return EQ_OP; } break;
-        case LastOp::MISMATCH: { return NEQ_OP; } break;
-        case LastOp::INVERTED: { return INV_OP; } break;
-    }
-
-    assert(false && "This should not happen");
-    return 0;
-}
-
-// What the chainer keeps for an anchor
 struct ChainTableElem {
     static constexpr size_t npos = std::numeric_limits<size_t>::max() / 2;
     using It = typename std::vector<Ranges>::const_iterator;
@@ -75,6 +54,7 @@ struct ChainTableElem {
 inline bool operator<(const ChainTableElem &a, const ChainTableElem &b) {
     return *a.it < *b.it;
 }
+
 
 std::tuple<bool, std::string_view, std::string_view, SOffset, SOffset, SOffset, SOffset>
 extract_gap_seqs_continue(std::string_view target,
