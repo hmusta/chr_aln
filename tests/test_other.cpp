@@ -485,6 +485,22 @@ TEST(MaxTreeTest, ForEachBestStopsWhenTheCallbackReturnsFalse) {
     EXPECT_EQ(Found({ { 2, 3 }, { 1, 2 } }), found);
 }
 
+TEST(MaxTreeTest, UnsetLeafIsNotLookedUp) {
+    MaxTree<int> tree(3);
+    tree.set(0, 1);
+    tree.set(1, 3);
+    tree.set(2, 2);
+    tree.unset(1);
+
+    std::vector<MaxTreeBase<int>::TreeRange> ranges;
+    Found found;
+    tree.for_each_best(0, 3, ranges, [&](size_t leaf, int value) {
+        found.emplace_back(leaf, value);
+        return true;
+    });
+    EXPECT_EQ(Found({ { 2, 2 }, { 0, 1 } }), found);
+}
+
 // Five leaves whose ranks are in another order. The first three ranks have the leaves
 // 2, 0 and 3, and of these, 2 and 0 are before the leaf 3. A leaf only comes up once it
 // was set.
@@ -513,6 +529,12 @@ TEST(MaxTree2DTest, ForEachBestOnlyHasLeavesBeforeTheRankAndTheLeaf) {
     found.clear();
     tree.for_each_best(5, 5, ranges, add);
     EXPECT_EQ(Found({ { 1, 9 }, { 3, 8 }, { 2, 7 }, { 0, 5 }, { 4, 1 } }), found);
+
+    // the leaf 3 is at the rank 2
+    tree.unset(2, 3);
+    found.clear();
+    tree.for_each_best(5, 5, ranges, add);
+    EXPECT_EQ(Found({ { 1, 9 }, { 2, 7 }, { 0, 5 }, { 4, 1 } }), found);
 }
 
 // with one byte for each leaf

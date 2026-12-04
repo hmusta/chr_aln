@@ -76,13 +76,10 @@ class MaxTree : public MaxTreeBase<Score> {
         nodes_.assign(2 * base_, { std::numeric_limits<Score>::lowest(), none });
     }
 
-    void set(size_t leaf, Score value) {
-        size_t node = base_ + leaf;
-        nodes_[node] = { value, leaf };
-        for (node /= 2; node; node /= 2) {
-            nodes_[node] = std::max(nodes_[2 * node], nodes_[2 * node + 1]);
-        }
-    }
+    void set(size_t leaf, Score value) { assign(leaf, { value, leaf }); }
+
+    // the leaf is as it was before it was set
+    void unset(size_t leaf) { assign(leaf, { std::numeric_limits<Score>::lowest(), none }); }
 
     // the highest value from the leaf begin to before the leaf end, and its leaf,
     // which is none if none of them was set
@@ -123,6 +120,14 @@ class MaxTree : public MaxTreeBase<Score> {
     }
 
   private:
+    void assign(size_t leaf, const std::pair<Score, size_t> &value) {
+        size_t node = base_ + leaf;
+        nodes_[node] = value;
+        for (node /= 2; node; node /= 2) {
+            nodes_[node] = std::max(nodes_[2 * node], nodes_[2 * node + 1]);
+        }
+    }
+
     // the highest value among the leaves below each node and the leaf that has it
     std::vector<std::pair<Score, size_t>> nodes_;
     size_t base_ = 1;
@@ -177,17 +182,13 @@ class MaxTree2D : public MaxTreeBase<Score> {
     // gives a value to the leaf, which is the one at the rank
     void set(size_t rank, size_t leaf, Score value) {
         values_[leaf] = value;
-        for (size_t level = 0; level < leaves_.size(); ++level) {
-            const size_t width = static_cast<size_t>(1) << level;
-            const size_t block = rank & ~(width - 1);
-            const size_t block_size = std::min(width, values_.size() - block);
-            Leaf *tree = nodes_[level].data() + 2 * block;
-            size_t node = width + find(level, block, 0, block_size, leaf);
-            tree[node] = static_cast<Leaf>(leaf);
-            for (node /= 2; node; node /= 2) {
-                tree[node] = get_best(tree[2 * node], tree[2 * node + 1]);
-            }
-        }
+        assign(rank, leaf, static_cast<Leaf>(leaf));
+    }
+
+    // the leaf, which is the one at the rank, is as it was before it was set
+    void unset(size_t rank, size_t leaf) {
+        values_[leaf] = std::numeric_limits<Score>::lowest();
+        assign(rank, leaf, none);
     }
 
     // Calls callback with the leaf and the value of each of the leaves before the leaf
@@ -222,6 +223,22 @@ class MaxTree2D : public MaxTreeBase<Score> {
     }
 
   private:
+    // puts entry, which is the leaf or none, where the leaf at the rank is in each
+    // block that has it
+    void assign(size_t rank, size_t leaf, Leaf entry) {
+        for (size_t level = 0; level < leaves_.size(); ++level) {
+            const size_t width = static_cast<size_t>(1) << level;
+            const size_t block = rank & ~(width - 1);
+            const size_t block_size = std::min(width, values_.size() - block);
+            Leaf *tree = nodes_[level].data() + 2 * block;
+            size_t node = width + find(level, block, 0, block_size, leaf);
+            tree[node] = entry;
+            for (node /= 2; node; node /= 2) {
+                tree[node] = get_best(tree[2 * node], tree[2 * node + 1]);
+            }
+        }
+    }
+
     // of two leaves, the one with the higher value
     Leaf get_best(Leaf a, Leaf b) const {
         if (a == none || b == none)

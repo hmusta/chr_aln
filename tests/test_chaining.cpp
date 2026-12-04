@@ -919,3 +919,21 @@ TEST(ChainingTest, BestSeedBeforeIsNotTheFirstOneLookedUp) {
     EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain(false));
     EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain());
 }
+
+// Three inverted seeds and no forward one. An inversion that starts with the longest
+// seed can end with it or with the seed after it in the target. For the end of the
+// chain, the last seeds of an inversion are looked up by the most that the gap after
+// them can score, and the longest seed comes up first. Ending with the other one scores
+// a little more, so the lookup has to go on after the first one that it finds.
+TEST(ChainingTest, BestLastInvSeedIsNotTheFirstOneLookedUp) {
+    ChainCase c;
+    c.target = fixed_seq(35, 200);
+    c.query = fixed_seq(107, 2);
+    c.inverted(0, 64);
+    c.query += fixed_seq(120, 32);
+    Ranges last = c.inverted(124, 152);
+    c.query += fixed_seq(102, 1);
+    Ranges first = c.inverted(16, 104);
+
+    EXPECT_EQ(std::vector<Ranges>({ first, last }), c.chain());
+}
