@@ -1869,7 +1869,7 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
             for (size_t fwd_i = 0; fwd_i < fwd_pos.size(); ++fwd_i) {
                 size_t j = fwd_pos[fwd_i];
                 chain_to(j, false);
-                progress_bar += fwd_i + 1;
+                progress_bar += fwd_i;
             }
         }
 
