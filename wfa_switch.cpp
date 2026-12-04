@@ -337,7 +337,7 @@ void update_breakpoints(wfa::WFAligner& aligner,
         bp_new.q2_left_gap = q2_left_gap;
         bp_new.q2_right_gap = q2_right_gap;
 
-        if (bp_new.all_on_right(t1_max, q1_max, t2_max, t2_max)) {
+        if (bp_new.all_on_right(t1_max, q1_max, t2_max, q2_max)) {
             // t1 will align to nothing, t2 will align to the concatenation of query_2 and query_rc_2
             if (t2_max == 0) {
                 // penalty already covers query_rc_2, now we need to cover query_2
@@ -359,7 +359,7 @@ void update_breakpoints(wfa::WFAligner& aligner,
 
             if (update_p >= breakpoints.min_p)
                 return;
-        } else if (bp_new.all_on_left(t1_max, q1_max, t2_max, t2_max)) {
+        } else if (bp_new.all_on_left(t1_max, q1_max, t2_max, q2_max)) {
             // t1 will align to the concatenation of query_1 and query_rc_1, t2 will align to nothing
             if (t1_max == 0) {
                 // penalty already covers query_1, now we need to cover query_rc_1
@@ -707,7 +707,7 @@ void update_breakpoints(wfa::WFAligner& aligner,
 
             auto [it_b, it_e] = wfa_it_1_fwd.get_min(diag_1_f, q1, q1 + 1);
             if (it_b == it_e)
-                break;
+                continue;
 
             // we now have q1 and t1
             min_update_p_2 = it_b->penalty + kt_b->penalty;
@@ -806,7 +806,7 @@ void update_breakpoints(wfa::WFAligner& aligner,
             }
 
             min_update_p_3 += min_update_p_2;
-            if (min_update_p_2 >= breakpoints.min_p)
+            if (min_update_p_3 >= breakpoints.min_p)
                 continue;
 
             auto [lt_b, lt_e] = wfa_it_2_bwd.get_min(diag_2_b, q2, q2 + 1);
@@ -1092,6 +1092,78 @@ run_alignment(wfa::WFAligner& aligner,
     #ifdef NDEBUG
     std::ignore = query_rc;
     #endif
+
+    if (query_1.empty() && query_rc_1.empty() && target_1.empty() && target_2.empty()) {
+        SOffset inv_len = query_rc_2.begin() - query_1.end();
+        SOffset inv_len_r = target_2.begin() - target_1.end();
+        assert(inv_len > 0);
+        assert(inv_len_r > 0);
+        return std::make_tuple(
+            0, Cigar(INV_OP, inv_len), 0, 0, 0, 0,
+            0, Cigar(), 0, 0, 0, 0,
+            inv_len, inv_len_r
+        );
+    } else if (query_1.empty() && query_rc_1.empty()) {
+        SOffset r_consumed_1 = 0;
+        Score score_1 = 0;
+        Cigar cigar_1;
+        if (target_1.size()) {
+            r_consumed_1 = target_1.size();
+            score_1 = score_model.get_gap_score(r_consumed_1);
+            cigar_1 = Cigar(TARGET_CONSUME_OP, r_consumed_1);
+        }
+
+        SOffset r_consumed_2 = 0;
+        Score score_2 = 0;
+        Cigar cigar_2;
+        if (target_2.size()) {
+            r_consumed_2 = target_2.size();
+            score_2 = score_model.get_gap_score(r_consumed_2);
+            cigar_2 = Cigar(TARGET_CONSUME_OP, r_consumed_2);
+        }
+
+        SOffset inv_len = query_rc_2.begin() - query_1.end();
+        SOffset inv_len_r = target_2.begin() - target_1.end();
+        assert(inv_len > 0);
+        assert(inv_len_r > 0);
+        cigar_1.push(INV_OP, inv_len);
+        return std::make_tuple(
+            score_1, std::move(cigar_1), r_consumed_1, 0, 0, 0,
+            score_2, std::move(cigar_2), r_consumed_2, 0, 0, 0,
+            inv_len, inv_len_r
+        );
+
+    } else if (target_1.empty() && target_2.empty()) {
+        SOffset q_consumed_1 = 0;
+        Score score_1 = 0;
+        Cigar cigar_1;
+        if (query_1.size()) {
+            q_consumed_1 = query_1.size();
+            score_1 = score_model.get_gap_score(q_consumed_1);
+            cigar_1 = Cigar(QUERY_CONSUME_OP, q_consumed_1);
+        }
+
+        SOffset q_consumed_2 = 0;
+        Score score_2 = 0;
+        Cigar cigar_2;
+        if (query_rc_2.size()) {
+            q_consumed_2 = query_rc_2.size();
+            score_2 = score_model.get_gap_score(q_consumed_2);
+            cigar_2 = Cigar(QUERY_CONSUME_OP, q_consumed_2);
+        }
+
+        SOffset inv_len = query_rc_2.begin() - query_1.end();
+        SOffset inv_len_r = target_2.begin() - target_1.end();
+        assert(inv_len > 0);
+        assert(inv_len_r > 0);
+        cigar_1.push(INV_OP, inv_len);
+
+        return std::make_tuple(
+            score_1, std::move(cigar_1), 0, q_consumed_1, 0, 0,
+            score_2, std::move(cigar_2), 0, q_consumed_2, 0, 0,
+            inv_len, inv_len_r
+        );
+    }
 
     Offset qi_1 = query_1.data() - query.data();
     Offset ti_1 = target_1.data() - target.data();

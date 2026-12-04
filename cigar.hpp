@@ -74,14 +74,15 @@ struct Cigar {
     Cigar& operator=(const Cigar&) = default;
     Cigar& operator=(Cigar&&) = default;
 
-    Cigar(char c, Offset num) : data_(1, std::make_pair(c, num)) {}
+    Cigar(char c, Offset num) : data_(1, std::make_pair(c, num)) { assert(num > 0); }
+
     Cigar(const std::string &cigar_str) {
         Offset num = 0;
-        for (char c : cigar_str) {
+        for (unsigned char c : cigar_str) {
             if (std::isdigit(c)) {
                 num = num * 10 + c - '0';
             } else {
-                assert(num);
+                assert(num > 0);
                 data_.emplace_back(c, num);
                 num = 0;
             }
@@ -100,6 +101,7 @@ struct Cigar {
     const_iterator cend() const { return data_.cend(); }
 
     void push(char c, Offset num, bool merge = false) {
+        assert(num > 0);
         switch (c) {
             case EQ_OP:
             case MATCH_OP:
@@ -124,13 +126,13 @@ struct Cigar {
 
     template <typename It>
     void insert(iterator it, It begin, It end, bool merge = false) {
-        if (merge && begin != end) {
-            if (it != data_.end() && (end - 1)->first == it->first) {
+        if (merge) {
+            if (it != data_.end() && begin != end && (end - 1)->first == it->first) {
                 it->second += (end - 1)->second;
                 --end;
             }
 
-            if (it != data_.begin() && begin->first == (it - 1)->first) {
+            if (it != data_.begin() && begin != end && begin->first == (it - 1)->first) {
                 (it - 1)->second += begin->second;
                 ++begin;
             }
@@ -163,7 +165,7 @@ inline void cigar_caller(const Cigar& cigar,
         if (terminate())
             return;
 
-        assert(num);
+        assert(num > 0);
         if (!terminate()) {
             switch (c) {
                 case EQ_OP:
