@@ -1829,8 +1829,12 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
             init_scores[f] = dp_table[fwd_pos[f]].chain_score;
         }
 
-        for (size_t j : fwd_pos) {
-            chain_to(j, false);
+        {
+            ProgressBar progress_bar(fwd_pos.size() , "Chaining without inversions", std::cerr, !show_progress);
+            for (size_t j : fwd_pos) {
+                chain_to(j, false);
+                ++progress_bar;
+            }
         }
 
         ChainScore floor = std::numeric_limits<ChainScore>::max();
