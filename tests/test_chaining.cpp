@@ -2,6 +2,7 @@
 
 #include "helpers.hpp"
 
+#include <random>
 #include <string>
 #include <string_view>
 
@@ -704,4 +705,189 @@ TEST(ChainingTest, MismatchScoring) {
         EXPECT_GT(all_match, split_score) << " = " << match_score << " + " << mismatch_score << "\t" << i << " / " << seq.size() << "\t" << seq_prefix << " vs. " << seq_suffix;
         EXPECT_LT(all_mismatch, split_score) << " = " << match_score << " + " << mismatch_score << "\t"  << i << " / " << seq.size() << "\t" << seq_prefix << " vs. " << seq_suffix;
     }
+}
+
+// The cases below are the smallest ones that reach parts of the chainer that the cases
+// above do not: where it stops trying seeds that cannot improve a score, where it
+// tries the forward seeds before a seed in more than one block, and inversions of more
+// than one seed that need the query in the gaps around them to be inverted too.
+namespace {
+
+// A sequence that looks random but is always the same
+std::string fixed_seq(unsigned seed, size_t len) {
+    std::mt19937 gen(seed);
+    std::string seq(len, 'A');
+    for (char &c : seq) {
+        c = "ACGT"[gen() % 4];
+    }
+
+    return seq;
+}
+
+// A query that is put together from copies of pieces of the target, with the anchor that
+// each copy gives
+struct ChainCase {
+    std::string target;
+    std::string query;
+    std::vector<Ranges> anchors;
+
+    // appends a copy of the target from begin to end to the query
+    Ranges forward(size_t begin, size_t end) {
+        anchors.emplace_back(begin, end, false, query.size(), query.size() + end - begin, false);
+        query += target.substr(begin, end - begin);
+        return anchors.back();
+    }
+
+    // appends the reverse complement of the target from begin to end to the query
+    Ranges inverted(size_t begin, size_t end) {
+        anchors.emplace_back(begin, end, false, query.size(), query.size() + end - begin, true);
+        query += reverse_complement(target.substr(begin, end - begin));
+        return anchors.back();
+    }
+
+    // The anchors of the best chain, without the two empty ones at its ends
+    std::vector<Ranges> chain(bool chain_inversions = true, size_t nthreads = 1, ChainScore *score = nullptr) const {
+        std::string query_rc = reverse_complement(query);
+        SeqIndex target_idx(target);
+        SeqIndex query_idx(query);
+        SeqIndex query_rc_idx(query_rc);
+        for (const Ranges &anchor : anchors) {
+            EXPECT_TRUE(anchor.check_equal(target, query, query_rc)) << anchor;
+        }
+
+        ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 16);
+        std::vector<Ranges> ranges = anchors;
+        auto [chain, chain_score] = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc,
+                                                 ranges, chain_score_model, chain_inversions, nthreads);
+        if (score)
+            *score = chain_score;
+
+        if (chain.size() < 2)
+            return {};
+
+        EXPECT_EQ(0u, chain.front().size());
+        EXPECT_EQ(0u, chain.back().size());
+        return std::vector<Ranges>(chain.begin() + 1, chain.end() - 1);
+    }
+};
+
+} // namespace
+
+// A short inverted seed next to two forward seeds that follow each other directly. It
+// cannot pay for opening an inversion, so nothing is tried with it: the forward seeds
+// stop looking back once no seed before them can help, and no forward seed after the
+// inverted one is tried with it.
+TEST(ChainingTest, SpuriousShortInvSeedIsSkipped) {
+    ChainCase c;
+    c.target = fixed_seq(1, 300);
+    Ranges first = c.forward(0, 150);
+    Ranges second = c.forward(150, 300);
+    c.inverted(140, 156);
+
+    EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain());
+}
+
+// Two forward seeds that follow each other directly, a forward seed after them in the
+// target whose query is before theirs, so that it scores low, and a short inverted seed
+// before and after it. The first inverted seed cannot improve the second forward seed
+// or the end, which score high, so these are left out, but it is tried with the
+// low-scoring one. Its chain then only has to reach up to that seed, and not on to the
+// second inverted seed.
+TEST(ChainingTest, InvSeedIsOnlyTriedWithSeedsItCanImprove) {
+    ChainCase c;
+    c.target = fixed_seq(2, 260);
+    c.forward(210, 230);
+    Ranges first = c.forward(0, 100);
+    Ranges second = c.forward(100, 200);
+    c.inverted(95, 111);
+    c.inverted(232, 248);
+
+    EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain());
+}
+
+// The forward seeds before a seed are tried 64 at a time. Here there are 65 forward
+// seeds of which none can follow another, since their order in the query is reversed, so
+// all of them score about the same and the end has to look at more than one block of
+// them. The one in the middle is on the diagonal and makes the best chain. The result
+// does not depend on the number of threads.
+TEST(ChainingTest, MoreForwardSeedsThanOneBlock) {
+    const size_t num_seeds = 65;
+    const size_t len = 30;
+    ChainCase c;
+    c.target = fixed_seq(3, num_seeds * len);
+    for (size_t i = num_seeds; i-- > 0; ) {
+        c.forward(i * len, (i + 1) * len);
+    }
+
+    const size_t mid = num_seeds / 2;
+    Ranges middle(mid * len, (mid + 1) * len, false, mid * len, (mid + 1) * len, false);
+
+    ChainScore score = 0;
+    EXPECT_EQ(std::vector<Ranges>({ middle }), c.chain(true, 1, &score));
+
+    ChainScore score_threads = 0;
+    EXPECT_EQ(std::vector<Ranges>({ middle }), c.chain(true, 4, &score_threads));
+    EXPECT_EQ(score, score_threads);
+}
+
+// An inversion of 200 bases of which only two seeds off its centre were found: 10 bases
+// are missing on one side and 100 on the other. The gaps around the seeds only have the
+// same length in the target and in the query if the query in them is inverted too, so
+// the chain needs that reading for an inversion of more than one seed.
+TEST(ChainingTest, InvSeedsOffCentreUseInvertedGaps) {
+    ChainCase c;
+    c.target = fixed_seq(4, 400);
+    Ranges prefix = c.forward(0, 100);
+    c.query += reverse_complement(c.target.substr(100, 200));
+    Ranges suffix = c.forward(300, 400);
+
+    Ranges inv_first(110, 150, false, 250, 290, true);
+    Ranges inv_second(152, 200, false, 200, 248, true);
+    c.anchors.emplace_back(inv_first);
+    c.anchors.emplace_back(inv_second);
+
+    EXPECT_EQ(std::vector<Ranges>({ prefix, inv_first, inv_second, suffix }), c.chain());
+}
+
+// Without inversions, the last seed is best reached from a long seed whose query comes
+// before the inversion. With them, the seed after the inversion scores much higher than
+// it did, so the hop from it has to be tried too, although it is not the one that the
+// chain without inversions has. A hop from it to the end is not needed, since the last
+// seed scores higher still.
+TEST(ChainingTest, HopFromSeedAfterInvBeatsForwardOnlyPredecessor) {
+    ChainCase c;
+    c.target = fixed_seq(5, 520);
+    Ranges prefix = c.forward(0, 60);
+    Ranges before_inv = c.forward(300, 400);
+    Ranges inv = c.inverted(60, 260);
+    Ranges after_inv = c.forward(260, 300);
+    c.query += fixed_seq(6, 120);
+    Ranges last = c.forward(420, 520);
+
+    // without inversions, the chain goes through the long seed
+    EXPECT_EQ(std::vector<Ranges>({ prefix, before_inv, last }), c.chain(false));
+    EXPECT_EQ(std::vector<Ranges>({ prefix, inv, after_inv, last }), c.chain());
+}
+
+// Two inverted seeds in a repeat that is its own reverse complement, so they overlap
+// in the target. The forward seed before them overlaps the first one by 6 bases, and
+// what is left of it then starts after the second one does. So the two cannot be in one
+// inversion, and the chain has the longer one of them alone.
+TEST(ChainingTest, OverlappingInvSeedsAfterTrimmedFirstSeed) {
+    std::string repeat;
+    for (size_t i = 0; i < 20; ++i) {
+        repeat += "ACGT";
+    }
+
+    ChainCase c;
+    c.target = fixed_seq(7, 100) + repeat + fixed_seq(8, 100);
+    c.query = c.target;
+
+    Ranges prefix(0, 106, false, 0, 106, false);
+    Ranges suffix(180, 280, false, 180, 280, false);
+    Ranges inv_first(100, 140, false, 140, 180, true);
+    Ranges inv_second(104, 160, false, 100, 156, true);
+    c.anchors = { prefix, suffix, inv_first, inv_second };
+
+    EXPECT_EQ(std::vector<Ranges>({ prefix, inv_second, suffix }), c.chain());
 }
