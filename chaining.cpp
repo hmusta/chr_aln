@@ -1824,6 +1824,8 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
 
     // the best chains without inversions, for min_scores. Then everything starts over
     if (chain_inversions && !inv_pos.empty()) {
+        std::cerr << "Initial chaining without inversions" << std::endl;
+
         std::vector<ChainScore> init_scores(fwd_pos.size());
         for (size_t f = 0; f < fwd_pos.size(); ++f) {
             init_scores[f] = dp_table[fwd_pos[f]].chain_score;
