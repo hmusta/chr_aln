@@ -461,7 +461,7 @@ TEST(MaxTreeTest, ForEachBestGoesFromHighestToLowest) {
     tree.set(3, 7);
     tree.set(4, 5);
 
-    std::vector<TreeRange<int>> ranges;
+    std::vector<MaxTreeBase<int>::TreeRange> ranges;
     Found found;
     tree.for_each_best(1, 5, ranges, [&](size_t leaf, int value) {
         found.emplace_back(leaf, value);
@@ -476,7 +476,7 @@ TEST(MaxTreeTest, ForEachBestStopsWhenTheCallbackReturnsFalse) {
     tree.set(1, 2);
     tree.set(2, 3);
 
-    std::vector<TreeRange<int>> ranges;
+    std::vector<MaxTreeBase<int>::TreeRange> ranges;
     Found found;
     tree.for_each_best(0, 3, ranges, [&](size_t leaf, int value) {
         found.emplace_back(leaf, value);
@@ -495,7 +495,7 @@ TEST(MaxTree2DTest, ForEachBestOnlyHasLeavesBeforeTheRankAndTheLeaf) {
     tree.set(2, 3, 8);
     tree.set(4, 4, 1);
 
-    std::vector<TreeRange<int>> ranges;
+    std::vector<MaxTreeBase<int>::TreeRange> ranges;
     Found found;
     auto add = [&](size_t leaf, int value) {
         found.emplace_back(leaf, value);
@@ -521,7 +521,7 @@ TEST(MaxTree2DTest, LeafTypeCanBeChosen) {
     tree.set(0, 1, 4);
     tree.set(1, 0, 6);
 
-    std::vector<TreeRange<int>> ranges;
+    std::vector<MaxTreeBase<int>::TreeRange> ranges;
     Found found;
     tree.for_each_best(2, 2, ranges, [&](size_t leaf, int value) {
         found.emplace_back(leaf, value);

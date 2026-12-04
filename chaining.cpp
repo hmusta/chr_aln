@@ -1834,8 +1834,8 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
     // is among the anchors that end before j in the query, see MaxTree2D. All of these
     // end before j in the target.
 
-    // what the lookups in the trees work with
-    std::vector<TreeRange<ChainScore>> tree_ranges;
+    // the heap that the lookups in the trees work with
+    std::vector<MaxTreeBase<ChainScore>::TreeRange> tree_ranges;
 
     // the slopes and the gap open cost. The trees are only used if dropping the
     // logarithm from the gap cost does not make it higher, and if the leaves can be
