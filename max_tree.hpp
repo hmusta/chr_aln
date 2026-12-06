@@ -222,6 +222,48 @@ class MaxTree2D : public MaxTreeBase<Score> {
         });
     }
 
+    // The same, for leaves of which the rank counts too: what a leaf is looked up by is
+    // its value plus get_bonus(rank) for its rank, which must not get higher with the
+    // rank. callback gets that sum. A block of ranks is looked up by the highest value
+    // in it plus the bonus of its first rank, which none of its leaves is above, and
+    // it is split in two until it is a single rank.
+    template <typename Bonus, typename Callback>
+    void for_each_best(size_t num_ranks, size_t num_leaves, std::vector<TreeRange> &ranges,
+                       const Bonus &get_bonus, const Callback &callback) const {
+        auto push = [&](size_t level, size_t block) {
+            if (block >= values_.size())
+                return;
+
+            const size_t width = static_cast<size_t>(1) << level;
+            const size_t end = find(level, block, 0, std::min(width, values_.size() - block), num_leaves);
+            const Leaf leaf = get(level, block, 0, end);
+            if (leaf != none)
+                this->push_range(ranges, { values_[leaf] + get_bonus(block), leaf, 0, end, level, block });
+        };
+
+        ranges.clear();
+        for (size_t level = 0; level < leaves_.size(); ++level) {
+            const size_t width = static_cast<size_t>(1) << level;
+            if (num_ranks & width)
+                push(level, num_ranks & ~(2 * width - 1));
+        }
+
+        while (!ranges.empty()) {
+            std::pop_heap(ranges.begin(), ranges.end());
+            const TreeRange best = ranges.back();
+            ranges.pop_back();
+            if (!best.level) {
+                if (!callback(best.leaf, best.value))
+                    return;
+
+                continue;
+            }
+
+            push(best.level - 1, best.block);
+            push(best.level - 1, best.block + (static_cast<size_t>(1) << (best.level - 1)));
+        }
+    }
+
   private:
     // puts entry, which is the leaf or none, where the leaf at the rank is in each
     // block that has it

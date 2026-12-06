@@ -937,3 +937,35 @@ TEST(ChainingTest, BestLastInvSeedIsNotTheFirstOneLookedUp) {
 
     EXPECT_EQ(std::vector<Ranges>({ first, last }), c.chain());
 }
+
+// Without inversions, the chain is the one with the least penalty, and an anchor is only
+// tried after the anchors that it can follow within the bound on that penalty. Four seeds
+// that follow each other directly have no penalty at all, so the bound stays at its
+// first value, and the first seed is too far before the last one to be tried with it.
+// The chain still has all four.
+TEST(ChainingTest, ForwardSeedsOutsideTheWindowAreNotNeeded) {
+    ChainCase c;
+    c.target = fixed_seq(9, 8000);
+    std::vector<Ranges> seeds;
+    for (size_t begin = 0; begin < c.target.size(); begin += 2000) {
+        seeds.emplace_back(c.forward(begin, begin + 2000));
+    }
+
+    EXPECT_EQ(seeds, c.chain(false));
+}
+
+// Two forward seeds with four bases between them in the target and one in the query, so
+// the first seed and the start of the chain are both on lower diagonals than the second
+// seed. In the lookup for the second seed, the start comes up first, since the least
+// penalty that a chain through it can have is lower. The chain through the first seed
+// has the lower penalty, so the lookup has to go on after the first anchor that it
+// finds.
+TEST(ChainingTest, BestForwardSeedBeforeIsNotTheFirstOneLookedUpByPenalty) {
+    ChainCase c;
+    c.target = fixed_seq(39, 120);
+    Ranges first = c.forward(44, 64);
+    c.query += fixed_seq(133, 1);
+    Ranges second = c.forward(68, 120);
+
+    EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain(false));
+}

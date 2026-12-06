@@ -551,3 +551,25 @@ TEST(MaxTree2DTest, LeafTypeCanBeChosen) {
     });
     EXPECT_EQ(Found({ { 0, 6 }, { 1, 4 } }), found);
 }
+
+// The same five leaves, looked up by their value minus ten times their rank. The leaf 1,
+// which has the highest value, is at the rank 3, so it comes after the leaves 2 and 0.
+// The leaf 3 is not before the leaf 3, and the leaf 4 is not at one of the first four
+// ranks.
+TEST(MaxTree2DTest, ForEachBestWithABonusForTheRank) {
+    MaxTree2D<int> tree({ 2, 0, 3, 1, 4 });
+    tree.set(3, 1, 9);
+    tree.set(0, 2, 7);
+    tree.set(2, 3, 8);
+    tree.set(4, 4, 1);
+    tree.set(1, 0, 5);
+
+    std::vector<MaxTreeBase<int>::TreeRange> ranges;
+    Found found;
+    tree.for_each_best(4, 3, ranges, [](size_t rank) { return -10 * static_cast<int>(rank); },
+                       [&](size_t leaf, int value) {
+        found.emplace_back(leaf, value);
+        return true;
+    });
+    EXPECT_EQ(Found({ { 2, 7 }, { 0, -5 }, { 1, -21 } }), found);
+}

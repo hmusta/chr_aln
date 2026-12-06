@@ -422,6 +422,532 @@ void print_chain(std::ostream &out,
     }
 }
 
+// Co-linear chaining of forward anchors by penalty, with the algorithm of Rizzo, Cáceres
+// and Mäkinen, "Practical colinear chaining on sequences revisited" (2025).
+//
+// A chain goes from an empty anchor at the start of both sequences to one at their end.
+// Adding an anchor after another one has a penalty that is never negative: the gap
+// penalty for the difference in length between the target and the query between them,
+// and the mismatch penalty for the unanchored stretch, which is as long as the shorter
+// one of the two. An anchor itself has none. If the anchor overlaps the one before it,
+// it is trimmed, and then the penalty is that of a gap as long as their diagonals are
+// apart. The best chain is the one with the least penalty in total.
+//
+// The best chain up to each anchor is found from the ones up to the anchors before it.
+// Not all of them are tried.
+//
+// In the paper, there is one bound for the whole chain: if the best chain has a penalty
+// of at most bound in total, then so has each of its steps, so only the anchors that an
+// anchor can come after with a penalty of at most bound are needed. No step over a
+// distance in the target has less than a penalty that grows with the distance, so
+// these are in a window of the anchors that end last before the anchor begins, plus the
+// ones that overlap it. The bound starts from a guess and is multiplied until the chain
+// that is found is within it, which is then the best one. This is chain_within(). For
+// long sequences, the bound gets so high that the window has all anchors, so it is only
+// used if the lookups below cannot be.
+//
+// With chain_with_lookups(), the anchors before an anchor are instead looked up in the
+// order of the least that a chain through them can have, and once that is more than the
+// best one so far, the rest are left out. A step has at least a penalty per base of
+// the unanchored stretch, plus one per base that the diagonals of the two anchors are
+// apart, plus the entropy of the bases in the gap. The stretch is as long as the gap
+// in the query if the anchor before is on a lower diagonal, and as long as the one in
+// the target if it is on a higher one. So in both cases, the first two are something
+// for the anchor before plus something for the anchor after, and the anchors are kept
+// in trees with their part of it, in the order of their diagonals.
+//
+// The gap begins where the anchor before ends, in the target if that anchor is on a
+// lower diagonal, and it is as long as the diagonals are apart. So it ends at where
+// that anchor ends in the query plus the diagonal of the anchor after. Its entropy is
+// at least the sum of what each base adds given the bases before it, from its begin to
+// its end, and that sum up to a position never gets less with the position. So the
+// anchors on lower diagonals are looked up in the order of their query ends too: a
+// block of them has at least the entropy up to where the gap of its first one would
+// end. See MaxTree2D. For the anchors on higher diagonals, it is the same with the
+// query and their target ends.
+//
+// In the paper, the anchors that overlap an anchor are looked up by their diagonals,
+// with one anchor at most per diagonal after anchors on one diagonal have been merged.
+// Here they are the anchors right before it in the order of their target ends and the
+// ones that end inside it in the query. All of them are tried, so nothing is merged.
+static std::pair<std::vector<Ranges>, ChainScore>
+chain_forward_ranges(const SeqIndex &target_idx,
+                     const SeqIndex &query_idx,
+                     std::string_view target,
+                     std::string_view query,
+                     const std::vector<Ranges> &ranges,
+                     const ChainScoreModel &chain_score_model,
+                     size_t nthreads,
+                     bool show_progress) {
+    const size_t npos = nidx;
+    const size_t num_threads = std::max<size_t>(nthreads, 1);
+    const ChainPenalty inf = std::numeric_limits<ChainPenalty>::infinity();
+
+    // the forward anchors and the two endpoints, in the order of their target ends
+    std::vector<Ranges> anchors;
+    anchors.reserve(ranges.size() + 2);
+    for (const Ranges &range : ranges) {
+        if (!range.qorientation)
+            anchors.emplace_back(range);
+    }
+
+    anchors.emplace_back(0, 0, false, 0, 0, false);
+    anchors.emplace_back(target.size(), target.size(), false, query.size(), query.size(), false);
+    std::sort(anchors.begin(), anchors.end());
+    const size_t size = anchors.size();
+    assert(!anchors[0].rend && !anchors[0].qend);
+    assert(anchors.back().rbegin == static_cast<SOffset>(target.size())
+            && anchors.back().qbegin == static_cast<SOffset>(query.size()));
+
+    // The gaps between the anchor a and the anchor b after it: the target and the query
+    // from the end of a to the part of b that is left after what overlaps a is trimmed
+    // off it, and how many bases of b are left. left is negative if b cannot follow a
+    struct Step {
+        std::string_view target_gap;
+        std::string_view query_gap;
+        SOffset left = -1;
+    };
+
+    auto get_step = [&](const Ranges &a, const Ranges &b) {
+        Step step;
+        if (a == b)
+            return step;
+
+        // both sequences have to advance
+        if (a.size() > 0 && b.size() > 0
+                && (a.rbegin >= b.rbegin || a.rend >= b.rend || a.qbegin >= b.qbegin || a.qend >= b.qend))
+            return step;
+
+        const SOffset left = std::min(b.rend - std::max(b.rbegin, a.rend), b.qend - std::max(b.qbegin, a.qend));
+        if (left < 0 || (b.size() > 0 && !left))
+            return step;
+
+        step.left = left;
+        step.target_gap = target.substr(a.rend, b.rend - left - a.rend);
+        step.query_gap = query.substr(a.qend, b.qend - left - a.qend);
+        return step;
+    };
+
+    // the unanchored stretch is in the sequence with the shorter gap
+    auto get_stretch = [&](const Step &step) -> std::pair<const SeqIndex&, std::string_view> {
+        if (step.target_gap.size() <= step.query_gap.size())
+            return { target_idx, step.target_gap };
+
+        return { query_idx, step.query_gap };
+    };
+
+    // the penalty of adding an anchor after another one
+    auto get_penalty = [&](const Step &step) -> ChainPenalty {
+        auto [stretch_idx, stretch] = get_stretch(step);
+        const ChainPenalty gap_penalty
+            = chain_score_model.get_gap_penalty(target_idx, step.target_gap, query_idx, step.query_gap);
+        const ChainPenalty mismatch_penalty = chain_score_model.get_mismatch_penalty(stretch_idx, stretch);
+        assert(gap_penalty >= 0);
+        assert(mismatch_penalty >= 0);
+
+        const ChainPenalty penalty = gap_penalty + mismatch_penalty;
+        assert(penalty >= 0);
+        return penalty;
+    };
+
+    // the mismatch penalty of a stretch of len bases, which only depends on len
+    auto get_stretch_penalty = [&](SOffset len) -> ChainPenalty {
+        if (!len)
+            return 0;
+
+        return 2 * (chain_score_model.m - chain_score_model.x)
+                * (chain_score_model.get_match_mismatch_estimate(len - 1).second + 1);
+    };
+    assert(target.empty() || get_stretch_penalty(1) == chain_score_model.get_mismatch_penalty(target_idx, target.substr(0, 1)));
+
+    // the gap penalty without the entropy of the bases in the gap, which is never negative
+    auto get_min_gap_penalty = [&](SOffset gap_edits) -> ChainPenalty {
+        return gap_edits ? chain_score_model.m * gap_edits - chain_score_model.get_gap_score(gap_edits) * 2 : 0;
+    };
+
+    // Neither of the two gets less with more bases if the gap penalty does not get less
+    // per base, and if no more bases are estimated to mismatch in a shorter stretch
+    // than in a longer one. Otherwise there is no window, and all anchors are tried
+    bool has_window = chain_score_model.m + 2 * chain_score_model.c1 >= 0 && chain_score_model.h >= 0
+                        && chain_score_model.open >= 0 && chain_score_model.c2 >= 0
+                        && chain_score_model.m >= chain_score_model.x;
+    for (size_t len = 1; has_window && len < chain_score_model.est_mismatches.size() + 2; ++len) {
+        has_window = chain_score_model.get_match_mismatch_estimate(len).second
+                        >= chain_score_model.get_match_mismatch_estimate(len - 1).second;
+    }
+
+    // No step from an anchor that ends dist bases before another one begins in the
+    // target has a penalty of less than this. If the two overlap in the query, the gap
+    // is longer than dist. If not, then at least half of the dist bases are in the
+    // unanchored stretch, or at least half of them are in the gap
+    auto get_min_penalty = [&](SOffset dist) -> ChainPenalty {
+        const SOffset half = (dist + 1) / 2;
+        return std::min(get_min_gap_penalty(half), get_stretch_penalty(half));
+    };
+
+    // the most that two such anchors can be apart for a penalty of at most bound
+    auto get_max_dist = [&](ChainPenalty bound) -> SOffset {
+        if (!has_window)
+            return target.size();
+
+        SOffset begin = 0;
+        SOffset end = target.size();
+        while (begin < end) {
+            const SOffset mid = begin + (end - begin + 1) / 2;
+            if (get_min_penalty(mid) <= bound) {
+                begin = mid;
+            } else {
+                end = mid - 1;
+            }
+        }
+
+        return begin;
+    };
+
+    // The first bound: one and a half times what the target bases that no anchor has
+    // would have as a penalty if all of them were in unanchored stretches, as the paper
+    // has it for a penalty of one per base. Then four times as much each time
+    const ChainPenalty ramp_up = 4;
+    ChainPenalty bound = 100;
+    {
+        SOffset covered_end = 0;
+        SOffset num_uncovered = 0;
+        std::vector<std::pair<SOffset, SOffset>> spans;
+        spans.reserve(size);
+        for (const Ranges &anchor : anchors) {
+            spans.emplace_back(anchor.rbegin, anchor.rend);
+        }
+
+        std::sort(spans.begin(), spans.end());
+        for (const auto &[rbegin, rend] : spans) {
+            num_uncovered += std::max<SOffset>(rbegin - covered_end, 0);
+            covered_end = std::max(covered_end, rend);
+        }
+
+        bound = std::max<ChainPenalty>(bound, 1.5L * 2 * (chain_score_model.m - chain_score_model.x)
+                                                    * chain_score_model.c2 * num_uncovered);
+    }
+
+    // the least penalty of a chain up to each anchor, and the anchor before it in that
+    // chain. Of the anchors that give the same penalty, the nearest one is kept
+    struct Best {
+        ChainPenalty penalty;
+        size_t last;
+    };
+
+    std::vector<Best> bests(size);
+    auto is_better = [](const Best &a, const Best &b) {
+        return a.penalty < b.penalty || (a.penalty == b.penalty && a.last != nidx && (b.last == nidx || a.last > b.last));
+    };
+
+    // The anchor i after the anchor j, if that step has a penalty of at most
+    // max_penalty. This is the penalty of the chain then, or inf if i cannot follow j
+    auto try_step = [&](size_t j, size_t i, ChainPenalty max_penalty, Best &best) {
+        if (bests[j].penalty == inf)
+            return inf;
+
+        const Step step = get_step(anchors[j], anchors[i]);
+        if (step.left < 0)
+            return inf;
+
+        const ChainPenalty penalty = get_penalty(step);
+        assert(!has_window || anchors[j].rend > anchors[i].rbegin
+                || penalty >= get_min_penalty(anchors[i].rbegin - anchors[j].rend));
+
+        const Best next{ bests[j].penalty + penalty, j };
+        if (penalty <= max_penalty && is_better(next, best))
+            best = next;
+
+        return next.penalty;
+    };
+
+    // one pass over the anchors for a bound. Without one, all anchors before each one
+    // are tried
+    const size_t min_parallel_steps = size_t(1) << 14;
+    std::vector<Best> thread_bests(num_threads);
+    auto chain_within = [&](ChainPenalty max_penalty, bool with_window) {
+        const SOffset max_dist = with_window ? get_max_dist(max_penalty) : target.size();
+        std::fill(bests.begin(), bests.end(), Best{ inf, npos });
+        bests[0].penalty = 0;
+
+        ProgressBar progress_bar(size - 1, "Chaining", std::cerr, !show_progress);
+        for (size_t i = 1; i < size; ++i) {
+            ++progress_bar;
+            Best best{ inf, npos };
+
+            // right after the start
+            try_step(0, i, max_penalty, best);
+
+            // the anchors that end at most max_dist bases before this one begins in the
+            // target, and the ones that end after that, which overlap it
+            const size_t first = std::partition_point(anchors.begin() + 1, anchors.begin() + i,
+                                                      [&](const Ranges &anchor) {
+                                                          return anchor.rend < anchors[i].rbegin - max_dist;
+                                                      }) - anchors.begin();
+            if (i - first < min_parallel_steps || num_threads == 1) {
+                for (size_t j = first; j < i; ++j) {
+                    try_step(j, i, max_penalty, best);
+                }
+            } else {
+                std::fill(thread_bests.begin(), thread_bests.end(), Best{ inf, npos });
+                #pragma omp parallel for num_threads(num_threads) schedule(static)
+                for (size_t j = first; j < i; ++j) {
+                    try_step(j, i, max_penalty, thread_bests[omp_get_thread_num()]);
+                }
+
+                for (const Best &thread_best : thread_bests) {
+                    if (is_better(thread_best, best))
+                        best = thread_best;
+                }
+            }
+
+            bests[i] = best;
+        }
+    };
+
+    // For the lookups: a stretch of len bases has a mismatch penalty of at least
+    // stretch_base + stretch_slope * len, and a gap of gap_edits bases a penalty of
+    // at least gap_base + gap_slope * gap_edits, which leaves out the entropy of its
+    // bases and the logarithm of its length. Past the end of the table of estimates,
+    // the mismatch penalty only grows by the slope
+    const ChainPenalty stretch_slope = 2 * (chain_score_model.m - chain_score_model.x) * chain_score_model.c2;
+    ChainPenalty stretch_base = inf;
+    for (size_t len = 1; len < chain_score_model.est_mismatches.size() + 2; ++len) {
+        stretch_base = std::min(stretch_base, get_stretch_penalty(len) - stretch_slope * len);
+    }
+
+    const ChainPenalty gap_slope = chain_score_model.m + 2 * chain_score_model.c1;
+    const ChainPenalty gap_base = 2 * chain_score_model.open;
+    const ChainPenalty lookup_slack = 1e-6L;
+    const bool use_lookups = chain_score_model.h >= 0 && size < MaxTree2D<ChainPenalty>::none;
+
+    // The entropy of the bases of a sequence from begin to before end is that of its
+    // first entropy_k + 1 bases, plus what each further base adds given the entropy_k
+    // bases before it, none of which is negative. This is the sum of what the bases add
+    // over the first pos of these, so the entropy is at least this for end - entropy_k
+    // minus this for begin + 1. offset is where the sequence begins in the indexed one
+    auto get_added_entropy = [](const SeqIndex &idx, SOffset offset, SOffset pos) -> ChainPenalty {
+        const SOffset last = idx.prefix_l2probs_kp1.size() - 1;
+        const size_t at = std::clamp<SOffset>(pos + offset, 0, last);
+        return idx.prefix_l2probs_k[at] - idx.prefix_l2probs_kp1[at];
+    };
+
+    const SOffset target_offset = target.data() - target_idx.seq.data();
+    const SOffset query_offset = query.data() - query_idx.seq.data();
+
+    // Where each anchor is for the lookups: its diagonal, where it is among the anchors
+    // in the order of their diagonals, from where to before where the ones on its
+    // diagonal are, and where it is in the order of their query ends
+    struct Place {
+        SOffset diag = 0;
+        size_t leaf = 0;
+        size_t diag_begin = 0;
+        size_t diag_end = 0;
+        size_t qend_rank = 0;
+    };
+
+    std::vector<Place> places(use_lookups ? size : 0);
+    std::vector<size_t> by_diag(places.size());
+    std::vector<std::pair<SOffset, size_t>> by_qend(places.size());
+    std::vector<uint32_t> low_leaf_of_qend_rank(places.size());
+    std::vector<uint32_t> high_leaf_of_rend_rank(places.size());
+    if (use_lookups) {
+        for (size_t i = 0; i < size; ++i) {
+            places[i].diag = anchors[i].rend - anchors[i].qend;
+            by_diag[i] = i;
+            by_qend[i] = { anchors[i].qend, i };
+        }
+
+        std::sort(by_diag.begin(), by_diag.end(), [&](size_t a, size_t b) {
+            return std::make_pair(places[a].diag, a) < std::make_pair(places[b].diag, b);
+        });
+        for (size_t begin = 0; begin < size; ) {
+            size_t end = begin;
+            while (end < size && places[by_diag[end]].diag == places[by_diag[begin]].diag) {
+                ++end;
+            }
+
+            for (size_t leaf = begin; leaf < end; ++leaf) {
+                Place &place = places[by_diag[leaf]];
+                place.leaf = leaf;
+                place.diag_begin = begin;
+                place.diag_end = end;
+            }
+
+            begin = end;
+        }
+
+        // the anchors are in the order of their target ends already. For the ones on
+        // higher diagonals, the leaves are in the order of the diagonals from the
+        // highest one down, since a lookup is among the first leaves
+        std::sort(by_qend.begin(), by_qend.end());
+        for (size_t rank = 0; rank < size; ++rank) {
+            places[by_qend[rank].second].qend_rank = rank;
+            low_leaf_of_qend_rank[rank] = places[by_qend[rank].second].leaf;
+            high_leaf_of_rend_rank[rank] = size - 1 - places[rank].leaf;
+        }
+    }
+
+    // The anchors of which the chain is final: for the anchors on their diagonal, for
+    // the ones on a higher one, which they are on a lower one for, and for the ones on
+    // a lower one. The trees give the highest value first, so they have what is taken
+    // off the penalty
+    MaxTree<ChainPenalty> tree_same(places.size());
+    MaxTree2D<ChainPenalty> tree_low(low_leaf_of_qend_rank);
+    MaxTree2D<ChainPenalty> tree_high(high_leaf_of_rend_rank);
+    std::vector<MaxTreeBase<ChainPenalty>::TreeRange> tree_ranges;
+    auto add_to_trees = [&](size_t i) {
+        const Place &place = places[i];
+        const Ranges &anchor = anchors[i];
+        const ChainPenalty penalty = bests[i].penalty;
+        tree_same.set(place.leaf, -(penalty - stretch_slope * anchor.rend));
+        tree_low.set(place.qend_rank, place.leaf,
+                     -(penalty - stretch_slope * anchor.qend - gap_slope * place.diag
+                        - get_added_entropy(target_idx, target_offset, anchor.rend + 1)));
+        tree_high.set(i, size - 1 - place.leaf,
+                      -(penalty - stretch_slope * anchor.rend + gap_slope * place.diag
+                        - get_added_entropy(query_idx, query_offset, anchor.qend + 1)));
+    };
+
+    auto chain_with_lookups = [&]() {
+        std::fill(bests.begin(), bests.end(), Best{ inf, npos });
+        bests[0].penalty = 0;
+        add_to_trees(0);
+
+        ProgressBar progress_bar(size - 1, "Chaining", std::cerr, !show_progress);
+        for (size_t i = 1; i < size; ++i) {
+            ++progress_bar;
+            Best best{ inf, npos };
+            const Ranges &to = anchors[i];
+            const Place &place = places[i];
+
+            // The anchors that this one does not begin after in the target, and the
+            // ones that it does not begin after in the query. It is trimmed for these,
+            // or there is no unanchored stretch, so they are all tried
+            const size_t first_overlap = std::partition_point(anchors.begin(), anchors.begin() + i,
+                                                              [&](const Ranges &anchor) {
+                                                                  return anchor.rend < to.rbegin;
+                                                              }) - anchors.begin();
+            for (size_t j = first_overlap; j < i; ++j) {
+                try_step(j, i, inf, best);
+            }
+
+            const auto qend_overlap = std::lower_bound(by_qend.begin(), by_qend.end(),
+                                                       std::make_pair(to.qbegin, static_cast<size_t>(0)));
+            for (auto it = qend_overlap;
+                    it != by_qend.end() && (it->first < to.qend || it->first == to.qbegin); ++it) {
+                if (it->second < first_overlap)
+                    try_step(it->second, i, inf, best);
+            }
+
+            // The others, which end before this one begins in both, the ones through
+            // which a chain can have the least penalty first
+            auto try_anchor = [&](size_t j, ChainPenalty min_penalty) {
+                if (min_penalty - lookup_slack > best.penalty)
+                    return false;
+
+                if (j < first_overlap) {
+                    assert(anchors[j].qend < to.qbegin);
+                    const ChainPenalty penalty = try_step(j, i, inf, best);
+                    assert(penalty >= min_penalty - lookup_slack);
+                    std::ignore = penalty;
+                }
+
+                return true;
+            };
+
+            // on its diagonal: a stretch and no gap
+            const ChainPenalty min_same = stretch_slope * to.rbegin + stretch_base;
+            tree_same.for_each_best(place.diag_begin, place.diag_end, tree_ranges, [&](size_t leaf, ChainPenalty value) {
+                return try_anchor(by_diag[leaf], min_same - value);
+            });
+
+            // on a lower diagonal: the gap is in the target, and ends at the query end
+            // of the anchor before plus this diagonal
+            const ChainPenalty min_low = stretch_slope * to.qbegin + stretch_base + gap_slope * place.diag + gap_base;
+            tree_low.for_each_best(qend_overlap - by_qend.begin(), place.diag_begin, tree_ranges,
+                                   [&](size_t rank) {
+                return -get_added_entropy(target_idx, target_offset, by_qend[rank].first + place.diag - entropy_k);
+            }, [&](size_t leaf, ChainPenalty value) {
+                return try_anchor(by_diag[leaf], min_low - value);
+            });
+
+            // on a higher diagonal: the gap is in the query, and ends at the target end
+            // of the anchor before minus this diagonal
+            const ChainPenalty min_high = stretch_slope * to.rbegin + stretch_base - gap_slope * place.diag + gap_base;
+            tree_high.for_each_best(first_overlap, size - place.diag_end, tree_ranges,
+                                    [&](size_t rank) {
+                return -get_added_entropy(query_idx, query_offset, anchors[rank].rend - place.diag - entropy_k);
+            }, [&](size_t leaf, ChainPenalty value) {
+                return try_anchor(by_diag[size - 1 - leaf], min_high - value);
+            });
+
+            bests[i] = best;
+            add_to_trees(i);
+        }
+    };
+
+    // the passes of the paper, with a bound that is raised until the chain is within it
+    auto chain_with_bounds = [&]() {
+        for (ChainPenalty max_penalty = bound; true; max_penalty *= ramp_up) {
+            chain_within(max_penalty, true);
+            if (bests.back().penalty <= max_penalty)
+                return;
+        }
+    };
+
+    if (use_lookups) {
+        chain_with_lookups();
+    } else {
+        chain_with_bounds();
+    }
+
+    #ifndef NDEBUG
+    // for few anchors, the passes with a bound and trying all anchors have to give the
+    // same penalty as the lookups
+    if (size <= 2048) {
+        const std::vector<Best> found = bests;
+        auto is_same = [&]() {
+            return std::abs(bests.back().penalty - found.back().penalty)
+                    <= 1e-9L * std::max<ChainPenalty>(1, found.back().penalty);
+        };
+
+        chain_with_bounds();
+        assert(is_same());
+        chain_within(inf, false);
+        assert(is_same());
+        bests = found;
+    }
+    #endif
+
+    // The chain, from its end. What is returned with it is its score, which is found
+    // from the same steps
+    std::vector<Ranges> chain;
+    for (size_t i = size - 1; i != npos; i = bests[i].last) {
+        chain.emplace_back(anchors[i]);
+    }
+
+    std::reverse(chain.begin(), chain.end());
+    assert(chain.size() >= 2 && chain.front() == anchors.front());
+    if (std::all_of(chain.begin(), chain.end(), [](const Ranges &anchor) { return !anchor.size(); }))
+        return {};
+
+    ChainScore chain_score = 0;
+    for (size_t k = 1; k < chain.size(); ++k) {
+        const Step step = get_step(chain[k - 1], chain[k]);
+        assert(step.left >= 0);
+        auto [stretch_idx, stretch] = get_stretch(step);
+        const SOffset gap_edits = std::abs(static_cast<SOffset>(step.target_gap.size())
+                                            - static_cast<SOffset>(step.query_gap.size()));
+        chain_score += chain_score_model.get_gap_score(gap_edits)
+                        + chain_score_model.get_mismatch_score_logodds(stretch_idx, stretch)
+                        + chain_score_model.get_match_score_logodds(
+                              target_idx, target.substr(chain[k].rend - step.left, step.left));
+    }
+
+    return std::make_pair(std::move(chain), chain_score);
+}
+
 std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_idx,
                                                    const SeqIndex &query_idx,
                                                    const SeqIndex &query_rc_idx,
@@ -442,6 +968,12 @@ std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_i
         range.assert_valid(false);
     }
     #endif
+
+    // without inversions, the chain is the one with the least penalty
+    if (!chain_inversions) {
+        return chain_forward_ranges(target_idx, query_idx, target, query, ranges, chain_score_model,
+                                    nthreads, show_progress);
+    }
 
     // add endpoints
     ranges.emplace_back(0, 0, false, 0, 0, false);
