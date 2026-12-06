@@ -30,7 +30,6 @@ static const unsigned char seq_ntext_table[256]
 
 static const unsigned char alph_size_ext = std::ranges::max(seq_ntext_table);
 static const size_t bits_per_char = std::bit_width(alph_size_ext);
-static const kmer_t kmer_mask = (static_cast<kmer_t>(1) << bits_per_char) - 1;
 
 inline unsigned char sanitize_nuc(unsigned char c) {
     c = std::toupper(c);
@@ -88,7 +87,7 @@ inline kmer_t init_kmer(std::string_view kmer_str) {
     return kmer;
 }
 
-inline kmer_t shift_kmer(kmer_t kmer, unsigned char c) {
+inline kmer_t shift_kmer(kmer_t kmer, kmer_t kmer_mask, unsigned char c) {
     return ((kmer << bits_per_char) & kmer_mask) + seq_ntext_table[sanitize_nuc(c)];
 }
 
@@ -96,10 +95,12 @@ inline void call_kmers(std::string_view str, size_t k, const std::function<void(
     if (str.size() < k)
         return;
 
+    const kmer_t kmer_mask = (static_cast<kmer_t>(1) << (bits_per_char * k)) - 1;
+
     kmer_t kmer = init_kmer(str.substr(0, k));
     callback(kmer);
     for (char c : str.substr(k)) {
-        kmer = shift_kmer(kmer, sanitize_nuc(c));
+        kmer = shift_kmer(kmer, kmer_mask, c);
         callback(kmer);
     }
 }
