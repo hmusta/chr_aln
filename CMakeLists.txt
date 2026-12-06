@@ -67,6 +67,7 @@ add_library(libchraln
     wfa_switch.cpp
     repeat_aligner.cpp
     chaining.cpp
+    chaining_score_model.cpp
 )
 target_compile_options(libchraln PRIVATE -Werror)
 target_compile_features(libchraln PRIVATE cxx_std_20)
