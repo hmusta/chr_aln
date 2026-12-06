@@ -12,6 +12,7 @@
 #include "helpers_seq_index.h"
 
 using ChainScore = long double;
+using ChainPenalty = long double;
 
 struct ChainScoreModel {
     ChainScoreModel(size_t min_seed_len,
@@ -45,21 +46,17 @@ struct ChainScoreModel {
                                           size_t long_indel_cutoff,
                                           bool verbose = false) const;
 
-    long double get_mismatch_score_logodds(const SeqIndex &idx, std::string_view seq) const;
+    std::pair<long double, long double> get_match_mismatch_estimate(size_t len) const;
 
-    long double get_match_score_logodds(const SeqIndex &idx, std::string_view seq) const;
+    ChainScore get_mismatch_score_logodds(const SeqIndex &idx, std::string_view seq) const;
+    ChainScore get_match_score_logodds(const SeqIndex &idx, std::string_view seq) const;
+    ChainScore get_gap_score(Offset gap_edits) const;
 
-    ChainScore get_gap_score(Offset gap_edits) const {
-        ChainScore gap_score = gap_edits > 0 ? -get_gap_cost(gap_edits) : 0;
-        assert(gap_score <= 0);
-        assert(gap_edits == 0 || gap_score < 0);
-        return gap_score;
-    }
-
-    long double get_gap_cost(double gap_edits) const {
-        assert(gap_edits >= 1.0);
-        return open + c1 * gap_edits + std::log2(gap_edits) * h;
-    }
+    ChainPenalty get_mismatch_penalty(const SeqIndex &idx, std::string_view seq) const;
+    ChainPenalty get_gap_penalty(const SeqIndex &target_idx,
+                                 std::string_view target_w,
+                                 const SeqIndex &query_idx,
+                                 std::string_view query_w) const;
 
     ChainScore compute_inv_open_s(size_t gap_switch) const {
         // if gap_switch == max_offset, then our scoring model has linear gap cost,
@@ -67,11 +64,11 @@ struct ChainScoreModel {
         // otherwise, estimate the slope from the long-gap part of the function
         size_t base_bp = gap_switch < max_offset ? gap_switch : 1;
 
-        // slope = get_gap_cost'(base_bp)
+        // slope = -get_gap_score'(base_bp)
         long double inv_slope = c1 + h * std::numbers::ln2_v<double> / base_bp;
 
         // get y-intercept
-        long double inv_open = get_gap_cost(base_bp) - inv_slope * base_bp;
+        long double inv_open = -get_gap_score(base_bp) - inv_slope * base_bp;
 
         return inv_open * -2;
     }

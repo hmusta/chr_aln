@@ -266,21 +266,85 @@ ChainScoreModel::ChainScoreModel(const ScoreModel &score_model,
     xx = lsub_rate - l2alph_size_m1;
 }
 
-long double ChainScoreModel::get_mismatch_score_logodds(const SeqIndex &idx, std::string_view seq) const {
+std::pair<long double, long double>
+ChainScoreModel::get_match_mismatch_estimate(size_t len) const {
+    if (!len)
+        return std::make_pair(0.0L, 0.0L);
+
+    size_t n = len + min_len;
+    size_t nest_idx = std::min(n, est_mismatches.size() - 1);
+
+    long double est_nmm = est_mismatches[nest_idx] + c2 * (n - nest_idx);
+    assert(est_nmm <= len);
+
+    long double est_nm = static_cast<long double>(len) - est_nmm;
+
+    return std::make_pair(est_nm, est_nmm);
+}
+
+ChainScore ChainScoreModel::get_mismatch_score_logodds(const SeqIndex &idx, std::string_view seq) const {
     if (seq.empty())
         return 0;
 
-    size_t n = seq.size() + min_len - 1;
-    size_t nest_idx = std::min(n, est_mismatches.size() - 1);
-    long double est_nmm = est_mismatches[nest_idx] + c2 * (n - nest_idx) + 1.0L;
-    assert(est_nmm <= seq.size());
-    long double est_nm = static_cast<long double>(seq.size()) - est_nmm;
+    auto [est_nm, est_nmm] = get_match_mismatch_estimate(seq.size() - 1);
+    est_nmm += 1.0L;
 
     return est_nmm * x + est_nm * m + idx.get_entropy(seq);
 }
 
-long double ChainScoreModel::get_match_score_logodds(const SeqIndex &idx, std::string_view seq) const {
+ChainScore ChainScoreModel::get_match_score_logodds(const SeqIndex &idx, std::string_view seq) const {
     return m * seq.size() + idx.get_entropy(seq);
+}
+
+ChainScore ChainScoreModel::get_gap_score(Offset gap_edits) const {
+    ChainScore gap_score = gap_edits > 0
+        ? -open - c1 * gap_edits - h * std::log2(static_cast<long double>(gap_edits))
+        : 0;
+    assert(gap_score <= 0);
+    assert(gap_edits == 0 || gap_score < 0);
+    return gap_score;
+}
+
+ChainPenalty ChainScoreModel::get_mismatch_penalty(const SeqIndex &idx, std::string_view seq) const {
+    std::ignore = idx;
+
+    if (seq.empty())
+        return 0;
+
+    auto [est_nm, est_nmm] = get_match_mismatch_estimate(seq.size() - 1);
+    est_nmm += 1.0L;
+
+    long double p = (m - x) * est_nmm * 2;
+    assert(p >= 0);
+    return p;
+}
+
+ChainPenalty ChainScoreModel::get_gap_penalty(const SeqIndex &target_idx,
+                                              std::string_view target_w,
+                                              const SeqIndex &query_idx,
+                                              std::string_view query_w) const {
+    SOffset dist = target_w.size();
+    SOffset qdist = query_w.size();
+    Offset gap_edits = std::abs(dist - qdist);
+
+    ChainPenalty gp = m * gap_edits - get_gap_score(gap_edits) * 2;
+
+    if (gap_edits > 0) {
+        assert(gp > 0);
+
+        // TODO: for now, we assume that the beginning is a single indel
+        if (dist > qdist) {
+            std::string_view target_indel(target_w.data(), dist - qdist);
+            gp += target_idx.get_entropy(target_indel);
+        } else {
+            std::string_view query_indel(query_w.data(), qdist - dist);
+            gp += query_idx.get_entropy(query_indel);
+        }
+
+        assert(gp > 0);
+    }
+
+    return gp;
 }
 
 struct ChainTableElem {
