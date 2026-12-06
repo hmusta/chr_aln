@@ -43,15 +43,17 @@ inline unsigned char sanitize_nuc(unsigned char c) {
 
 std::string reverse_complement(std::string_view fw);
 
+// the character of each code, so that seq_ntext_table[alph_ext[e]] is e: the first one
+// that has that code, which is the upper case one, and T before U
 static const std::string alph_ext = []() {
-    std::string alph_ext;
-    alph_ext.reserve(alph_size_ext + 1);
-    for (size_t i = 0; i < 256 && alph_ext.size() < alph_size_ext; ++i) {
-        if (seq_ntext_table[i] < alph_size_ext) {
-            char c = i;
-            alph_ext += c;
-        }
+    std::string alph_ext(alph_size_ext, '\0');
+    for (size_t i = 0; i < 256; ++i) {
+        const unsigned char code = seq_ntext_table[i];
+        if (code < alph_size_ext && !alph_ext[code])
+            alph_ext[code] = i;
     }
+
+    assert(std::ranges::find(alph_ext, '\0') == alph_ext.end());
     return alph_ext;
 }();
 static const std::string alph = alph_ext.substr(0, alph_size);
