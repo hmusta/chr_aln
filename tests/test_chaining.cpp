@@ -1010,6 +1010,9 @@ TEST(ChainingTest, BestChainOfTheChainXCounterexample) {
     EXPECT_EQ(best, c.chain_forward(ForwardChaining::BOUNDS));
     EXPECT_EQ(best, c.chain_forward(ForwardChaining::BOUNDS, 223));
 
+    // with a bound that no chain is within, the passes go on until one is
+    EXPECT_EQ(best, c.chain_forward(ForwardChaining::LOOKUPS, 1));
+
     const std::vector<Ranges> chainx = c.chain_forward(ForwardChaining::CHAINX, 223);
     ASSERT_EQ(3u, chainx.size());
     EXPECT_EQ(first, chainx[0]);

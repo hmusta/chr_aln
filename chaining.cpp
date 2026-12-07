@@ -82,7 +82,15 @@ void print_chain(std::ostream &out,
 //
 // With chain_with_lookups(), the anchors before an anchor are instead looked up in the
 // order of the least that a chain through them can have, and once that is more than the
-// best one so far, the rest are left out. See ChainLookup for what that is.
+// best one so far, the rest are left out. See ChainLookup for what that is. The bound
+// of the paper is kept for these too: no step has a negative penalty, so if the best
+// chain is within the bound, then so is what it has up to each of its anchors. So an
+// anchor that no chain within the bound gets to is left out for the anchors after it,
+// and the anchors before one are not looked up past the bound. Here the bound does not
+// have to be low for a window to be short, so it starts from the penalty of the chain
+// without anchors, which the best chain is always within: there is one pass, and what
+// it leaves out are the anchors that are worse to get to than no chain at all. A lower
+// bound leaves out a few more, but the pass that finds it takes longer than that saves.
 //
 // ChainX, which the paper starts from, had the same passes with another window: the
 // anchors that begin at most as many bases before an anchor in the target as the bound
@@ -280,12 +288,17 @@ chain_forward_ranges(const SeqIndex &target_idx,
         }
     };
 
-    // Each anchor after the best one of the anchors before it, which are looked up in
-    // the order of the least penalty that a chain through them can have
+    // One pass over the anchors for a bound, each after the best one of the anchors
+    // before it, which are looked up in the order of the least penalty that a chain
+    // through them can have. Only the chains of at most max_penalty are kept. The best
+    // chain up to an anchor goes through the best one up to the anchor before it, which
+    // does not have more, so for each anchor that a chain within the bound gets to, this
+    // finds what it would find without a bound, and the others are left out
     ChainLookup::TreeRanges tree_ranges;
-    auto chain_with_lookups = [&]() {
+    auto chain_with_lookups = [&](ChainPenalty max_penalty) {
         std::fill(bests.begin(), bests.end(), Best{ inf, npos });
         bests[0].penalty = 0;
+        lookup.clear();
         lookup.add(0, 0);
 
         ProgressBar progress_bar(size - 1, "Chaining", std::cerr, !show_progress);
@@ -293,7 +306,7 @@ chain_forward_ranges(const SeqIndex &target_idx,
             ++progress_bar;
             Best best{ inf, npos };
             lookup.for_each_before(i, tree_ranges, [&](size_t j, ChainPenalty min_penalty) {
-                if (min_penalty - ChainLookup::slack > best.penalty)
+                if (min_penalty - ChainLookup::slack > std::min(best.penalty, max_penalty))
                     return false;
 
                 const ChainPenalty penalty = try_step(j, i, inf, best);
@@ -302,35 +315,43 @@ chain_forward_ranges(const SeqIndex &target_idx,
                 return true;
             });
 
+            if (best.penalty > max_penalty)
+                continue;
+
             bests[i] = best;
             lookup.add(i, best.penalty);
         }
     };
 
-    // the passes of the paper, or of ChainX, with a bound that is raised until the chain
-    // is within it
-    if (first_bound > 0)
+    // The passes with a bound that is raised until the chain is within it, which is
+    // the best one then. The lookups start from the penalty of the chain without anchors
+    const bool with_lookups = lookup.has_lookups() && method == ForwardChaining::LOOKUPS;
+    if (first_bound > 0) {
         bound = first_bound;
+    } else if (with_lookups) {
+        bound = lookup.get_penalty(lookup.get_step(anchors.front(), anchors.back()));
+    }
 
-    auto chain_with_bounds = [&](Window window) {
+    auto chain_with_bounds = [&](const auto &chain_within_bound) {
         for (ChainPenalty max_penalty = bound; true; max_penalty *= ramp_up) {
-            chain_within(max_penalty, window);
+            chain_within_bound(max_penalty);
             if (bests.back().penalty <= max_penalty)
                 return;
         }
     };
 
     if (method == ForwardChaining::CHAINX) {
-        chain_with_bounds(Window::BY_START);
-    } else if (lookup.has_lookups() && method == ForwardChaining::LOOKUPS) {
-        chain_with_lookups();
+        chain_with_bounds([&](ChainPenalty max_penalty) { chain_within(max_penalty, Window::BY_START); });
+    } else if (with_lookups) {
+        chain_with_bounds(chain_with_lookups);
     } else {
-        chain_with_bounds(Window::BY_END);
+        chain_with_bounds([&](ChainPenalty max_penalty) { chain_within(max_penalty, Window::BY_END); });
     }
 
     #ifndef NDEBUG
     // for few anchors, the passes with a bound and trying all anchors have to give the
-    // same penalty as the lookups
+    // same penalty as the lookups, and the lookups have to find the same for each anchor
+    // that they kept as they do without a bound
     if (size <= 2048 && method != ForwardChaining::CHAINX) {
         const std::vector<Best> found = bests;
         auto is_same = [&]() {
@@ -338,7 +359,16 @@ chain_forward_ranges(const SeqIndex &target_idx,
                     <= 1e-9L * std::max<ChainPenalty>(1, found.back().penalty);
         };
 
-        chain_with_bounds(Window::BY_END);
+        if (lookup.has_lookups()) {
+            chain_with_lookups(inf);
+            for (size_t i = 0; i < size; ++i) {
+                assert(bests[i].penalty < inf);
+                assert(found[i].penalty == inf
+                        || (found[i].penalty == bests[i].penalty && found[i].last == bests[i].last));
+            }
+        }
+
+        chain_with_bounds([&](ChainPenalty max_penalty) { chain_within(max_penalty, Window::BY_END); });
         assert(is_same());
         chain_within(inf, Window::NONE);
         assert(is_same());
