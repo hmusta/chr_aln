@@ -342,3 +342,10 @@ ChainPenalty ChainScoreModel::get_gap_penalty(const SeqIndex &target_idx,
 
     return gp;
 }
+
+ChainPenalty ChainScoreModel::get_inv_penalty(Offset inv_len, bool open) const {
+    // a score s that is not for any bases is a penalty of -2s
+    ChainPenalty p = (inv_ext_s * inv_len + (open ? inv_open_s : 0)) * -2;
+    assert(p >= 0);
+    return p;
+}

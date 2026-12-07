@@ -146,6 +146,28 @@ extract_gap_seqs_switch(std::string_view target,
                            overlap);
 }
 
+// How chain_forward_ranges() finds its chain. LOOKUPS and BOUNDS give the chain with the
+// least penalty: LOOKUPS is the one to use, and BOUNDS has the passes of the paper that
+// it is checked against. CHAINX is for tests: it leaves out an anchor before another one
+// if the two begin more bases apart in the target than the bound, as ChainX did before
+// that paper, which can miss the best chain.
+enum class ForwardChaining { LOOKUPS, BOUNDS, CHAINX };
+
+// The chain of the forward anchors of ranges with the least penalty, and that penalty,
+// negated, as its score. first_bound is the bound that BOUNDS and CHAINX start with, or 0
+// for a guess from the anchors.
+std::pair<std::vector<Ranges>, ChainScore>
+chain_forward_ranges(const SeqIndex &target_idx,
+                     const SeqIndex &query_idx,
+                     std::string_view target,
+                     std::string_view query,
+                     const std::vector<Ranges> &ranges,
+                     const ChainScoreModel &chain_score_model,
+                     size_t nthreads = 1,
+                     bool show_progress = false,
+                     ForwardChaining method = ForwardChaining::LOOKUPS,
+                     ChainPenalty first_bound = 0);
+
 std::pair<std::vector<Ranges>, ChainScore> chain_ranges(const SeqIndex &target_idx,
                                                    const SeqIndex &query_idx,
                                                    const SeqIndex &query_rc_idx,

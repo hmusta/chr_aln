@@ -58,6 +58,10 @@ struct ChainScoreModel {
                                  const SeqIndex &query_idx,
                                  std::string_view query_w) const;
 
+    // the penalty of an inversion of inv_len bases of the query, with or without what
+    // opening it adds
+    ChainPenalty get_inv_penalty(Offset inv_len, bool open) const;
+
     ChainScore compute_inv_open_s(size_t gap_switch) const {
         // if gap_switch == max_offset, then our scoring model has linear gap cost,
         // so use the beginning of the curve to estimate the slope

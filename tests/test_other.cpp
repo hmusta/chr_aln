@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "chaining_score_model.h"
 #include "helpers.hpp"
 
 #include <algorithm>
@@ -572,4 +573,17 @@ TEST(MaxTree2DTest, ForEachBestWithABonusForTheRank) {
         return true;
     });
     EXPECT_EQ(Found({ { 2, 7 }, { 0, -5 }, { 1, -21 } }), found);
+}
+
+// ---------------------------------------------------------- ChainScoreModel --
+
+// Opening an inversion has a score that is not above 0, so its penalty, which is minus
+// twice that, is not below 0. Extending one has no penalty in this model.
+TEST(ChainScoreModelTest, InvPenaltyIsMinusTwiceTheScore) {
+    ChainScoreModel model(ScoreModel(0.005, 0.007, 0.02, 26), 31);
+
+    EXPECT_GT(model.get_inv_penalty(0, true), 0);
+    EXPECT_EQ(model.inv_open_s * -2, model.get_inv_penalty(0, true));
+    EXPECT_EQ(model.get_inv_penalty(0, true), model.get_inv_penalty(100, true));
+    EXPECT_EQ(0, model.get_inv_penalty(100, false));
 }

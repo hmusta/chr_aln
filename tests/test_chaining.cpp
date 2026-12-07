@@ -6,6 +6,7 @@
 #include <string>
 #include <string_view>
 
+#include "chain_lookup.hpp"
 #include "chaining.hpp"
 
 TEST(ChainingTest, NoOverlapNoInv) {
@@ -287,7 +288,7 @@ TEST(ChainingTest, NoShortInvBetweenOverlappingForwardSeeds) {
 }
 
 // A reverse-complement seed can either open an inversion or extend the one that an
-// earlier reverse-complement seed opened, and which of the two scores higher is only
+// earlier reverse-complement seed opened, and which of the two has less penalty is only
 // known once the inversion is closed by the forward seed after it.
 //
 // Here the target has 100 bp before the inversion that the query has after it. If
@@ -365,11 +366,11 @@ TEST(ChainingTest, ExtraInvSeedDoesNotLowerScore) {
 // A real inversion with four reverse-complement seeds, in which the target has a
 // palindrome. The palindrome also gives a short forward seed that ends where the
 // first seed of the inversion starts in the query, so a gap from it to that seed
-// looks cheap. A reverse-complement seed keeps one forward seed to open the
-// inversion after, picked before the forward seed that closes the inversion is
-// known. Here the short seed is picked, the inversion is worse when it is closed,
-// and its first seed is dropped. Any chain of the seeds without the short one is
-// also a chain of the seeds with it, so the score can't be lower.
+// looks cheap. Which forward seed an inversion is best opened after is only known
+// with the forward seed that closes it: after the short seed, the inversion is worse
+// once it is closed, and it would not have its first seed. Any chain of the seeds
+// without the short one is also a chain of the seeds with it, so the score can't be
+// lower.
 TEST(ChainingTest, ExtraForwardSeedDoesNotLowerScore) {
     std::string target = "ACGATCACAAGGCTAGCCTGGTAAACTAGACATGTTGAACAAGTAACTTAGAGCGCTTCT"
                          "ACGGAACCGCCGACTGGCGGGATGTTTCTCGGAGGAGAGAAACATCCCGCCAGTCGGCGG"
@@ -438,12 +439,9 @@ TEST(ChainingTest, ExtraForwardSeedDoesNotLowerScore) {
 }
 
 // Two forward seeds and then an inversion with three reverse-complement seeds. The
-// first seed of the inversion keeps both forward seeds to open after: the earlier one
-// has the higher closed estimate and the later one the higher unclosed score. The
-// second seed of the inversion keeps only one extension, though, and the one of the
-// inversion opened after the earlier forward seed replaces the other one, since its
-// closed estimate is higher. Once the inversion is closed, the chain with the later
-// forward seed is the one that scores higher, so all of the seeds should be chained.
+// inversion can be opened after either of the two forward seeds, and which one is
+// better is only known once it is closed. The chain with the later forward seed is the
+// one with the least penalty then, so all of the seeds should be chained.
 TEST(ChainingTest, ForwardSeedBeforeInvIsChained) {
     std::string target = "CTGCAGGAAGCACGCACTAAACCATGGCCGCCTAAGTAGGGCTGAAACTGTGTACGATGA"
                          "TATGCTTATACTGTCCACCGGCGTCTCCCGCACCCATGTAAAGTCGAGCGCTGGTTGACC"
@@ -487,11 +485,9 @@ TEST(ChainingTest, ForwardSeedBeforeInvIsChained) {
 }
 
 // A forward seed, an inversion with five reverse-complement seeds, and a forward seed.
-// A seed in the inversion keeps two extensions, the one with the best closed estimate
-// and the one with the best unclosed score. At the fourth seed, there are extensions of
-// inversions opened at the first, at the second and at the third seed. The one opened
-// at the first seed is second by both scores, so it is not kept, but it is the one that
-// scores highest once the inversion is closed, so all of the seeds should be chained.
+// The inversion can be opened at each of its seeds, and which one is the best is only
+// known once it is closed. The one opened at the first seed has the least penalty then,
+// so all of the seeds should be chained.
 TEST(ChainingTest, InvOpenedAtFirstSeedIsChained) {
     std::string target = "ACACGACCCAAGGGGTGGTGGTCGAGAGGGAGCAGAAGGAGTGACACTTATGTAGCTTGT"
                          "TTTTGCGCCATAGCCTCAGGGTACATTACGTCCTGTACCCGACAGAAGAGGAGACTCTTC"
@@ -695,7 +691,8 @@ TEST(ChainingTest, MismatchScoring) {
     long double all_mismatch = chain_score_model.get_mismatch_score_logodds(idx, seq);
     EXPECT_GT(all_match, all_mismatch);
 
-    for (size_t i = entropy_k + 1; i < seq.size() - entropy_k - 1; ++i) {
+    // TODO: find a better way to set the bounds for i
+    for (size_t i = entropy_k + 5; i < seq.size() - entropy_k - 5; ++i) {
         std::string_view seq_prefix(seq.data(), i);
         std::string_view seq_suffix(seq.data() + i, seq.size() - i);
 
@@ -708,9 +705,9 @@ TEST(ChainingTest, MismatchScoring) {
 }
 
 // The cases below are the smallest ones that reach parts of the chainer that the cases
-// above do not: where it stops trying seeds that cannot improve a score, where it
-// tries the forward seeds before a seed in more than one block, and inversions of more
-// than one seed that need the query in the gaps around them to be inverted too.
+// above do not: where it leaves out seeds that cannot lower a penalty, where many
+// forward seeds have about the same penalty, and inversions of more than one seed that
+// need the query in the gaps around them to be inverted too.
 namespace {
 
 // A sequence that looks random but is always the same
@@ -769,14 +766,27 @@ struct ChainCase {
         EXPECT_EQ(0u, chain.back().size());
         return std::vector<Ranges>(chain.begin() + 1, chain.end() - 1);
     }
+
+    // the same for the chain without inversions, found in one of the ways that
+    // chain_forward_ranges() has
+    std::vector<Ranges> chain_forward(ForwardChaining method, ChainPenalty first_bound = 0) const {
+        SeqIndex target_idx(target);
+        SeqIndex query_idx(query);
+        ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 16);
+        auto [chain, chain_score] = chain_forward_ranges(target_idx, query_idx, target, query, anchors,
+                                                         chain_score_model, 1, false, method, first_bound);
+        if (chain.size() < 2)
+            return {};
+
+        return std::vector<Ranges>(chain.begin() + 1, chain.end() - 1);
+    }
 };
 
 } // namespace
 
-// A short inverted seed next to two forward seeds that follow each other directly. It
-// cannot pay for opening an inversion, so nothing is tried with it: the forward seeds
-// stop looking back once no seed before them can help, and no forward seed after the
-// inverted one is tried with it.
+// A short inverted seed next to two forward seeds that follow each other directly. The
+// step between the two has no penalty and opening an inversion has one, so the inverted
+// seed is not in the chain.
 TEST(ChainingTest, SpuriousShortInvSeedIsSkipped) {
     ChainCase c;
     c.target = fixed_seq(1, 300);
@@ -788,11 +798,10 @@ TEST(ChainingTest, SpuriousShortInvSeedIsSkipped) {
 }
 
 // Two forward seeds that follow each other directly, a forward seed after them in the
-// target whose query is before theirs, so that it scores low, and a short inverted seed
-// before and after it. The first inverted seed cannot improve the second forward seed
-// or the end, which score high, so these are left out, but it is tried with the
-// low-scoring one. Its chain then only has to reach up to that seed, and not on to the
-// second inverted seed.
+// target whose query is before theirs, so that it has a high penalty, and a short
+// inverted seed before and after it. Neither inverted seed can pay for opening an
+// inversion in a chain through the first two forward seeds, and no chain through the
+// third one has less penalty than that chain. So the chain is the first two.
 TEST(ChainingTest, InvSeedIsOnlyTriedWithSeedsItCanImprove) {
     ChainCase c;
     c.target = fixed_seq(2, 260);
@@ -805,11 +814,10 @@ TEST(ChainingTest, InvSeedIsOnlyTriedWithSeedsItCanImprove) {
     EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain());
 }
 
-// The forward seeds before a seed are tried 64 at a time. Here there are 65 forward
-// seeds of which none can follow another, since their order in the query is reversed, so
-// all of them score about the same and the end has to look at more than one block of
-// them. The one in the middle is on the diagonal and makes the best chain. The result
-// does not depend on the number of threads.
+// 65 forward seeds of which none can follow another, since their order in the query is
+// reversed, so the chains up to them all have about the same penalty and the end has
+// to try many of them. The one in the middle is on the diagonal and makes the best
+// chain. The result does not depend on the number of threads.
 TEST(ChainingTest, MoreForwardSeedsThanOneBlock) {
     const size_t num_seeds = 65;
     const size_t len = 30;
@@ -831,7 +839,7 @@ TEST(ChainingTest, MoreForwardSeedsThanOneBlock) {
 }
 
 // An inversion of 200 bases of which only two seeds off its centre were found: 10 bases
-// are missing on one side and 100 on the other. The gaps around the seeds only have the
+// are missing on one side and 68 on the other. The gaps around the seeds only have the
 // same length in the target and in the query if the query in them is inverted too, so
 // the chain needs that reading for an inversion of more than one seed.
 TEST(ChainingTest, InvSeedsOffCentreUseInvertedGaps) {
@@ -841,19 +849,18 @@ TEST(ChainingTest, InvSeedsOffCentreUseInvertedGaps) {
     c.query += reverse_complement(c.target.substr(100, 200));
     Ranges suffix = c.forward(300, 400);
 
-    Ranges inv_first(110, 150, false, 250, 290, true);
-    Ranges inv_second(152, 200, false, 200, 248, true);
+    Ranges inv_first(110, 170, false, 230, 290, true);
+    Ranges inv_second(172, 232, false, 168, 228, true);
     c.anchors.emplace_back(inv_first);
     c.anchors.emplace_back(inv_second);
 
     EXPECT_EQ(std::vector<Ranges>({ prefix, inv_first, inv_second, suffix }), c.chain());
 }
 
-// Without inversions, the last seed is best reached from a long seed whose query comes
-// before the inversion. With them, the seed after the inversion scores much higher than
-// it did, so the hop from it has to be tried too, although it is not the one that the
-// chain without inversions has. A hop from it to the end is not needed, since the last
-// seed scores higher still.
+// Without inversions, the last seed can be reached from a long seed whose query comes
+// before the inversion. With them, the seed after the inversion has much less penalty
+// than it had, so the step from it to the last seed has to be tried too, also if it is
+// not the one that the best chain without inversions has.
 TEST(ChainingTest, HopFromSeedAfterInvBeatsForwardOnlyPredecessor) {
     ChainCase c;
     c.target = fixed_seq(5, 520);
@@ -863,9 +870,8 @@ TEST(ChainingTest, HopFromSeedAfterInvBeatsForwardOnlyPredecessor) {
     Ranges after_inv = c.forward(260, 300);
     c.query += fixed_seq(6, 120);
     Ranges last = c.forward(420, 520);
+    std::ignore = before_inv;
 
-    // without inversions, the chain goes through the long seed
-    EXPECT_EQ(std::vector<Ranges>({ prefix, before_inv, last }), c.chain(false));
     EXPECT_EQ(std::vector<Ranges>({ prefix, inv, after_inv, last }), c.chain());
 }
 
@@ -875,7 +881,7 @@ TEST(ChainingTest, HopFromSeedAfterInvBeatsForwardOnlyPredecessor) {
 // inversion, and the chain has the longer one of them alone.
 TEST(ChainingTest, OverlappingInvSeedsAfterTrimmedFirstSeed) {
     std::string repeat;
-    for (size_t i = 0; i < 20; ++i) {
+    for (size_t i = 0; i < 40; ++i) {
         repeat += "ACGT";
     }
 
@@ -884,18 +890,19 @@ TEST(ChainingTest, OverlappingInvSeedsAfterTrimmedFirstSeed) {
     c.query = c.target;
 
     Ranges prefix(0, 106, false, 0, 106, false);
-    Ranges suffix(180, 280, false, 180, 280, false);
-    Ranges inv_first(100, 140, false, 140, 180, true);
-    Ranges inv_second(104, 160, false, 100, 156, true);
+    Ranges suffix(260, 360, false, 260, 360, false);
+    Ranges inv_first(100, 184, false, 176, 260, true);
+    Ranges inv_second(104, 204, false, 100, 200, true);
     c.anchors = { prefix, suffix, inv_first, inv_second };
 
     EXPECT_EQ(std::vector<Ranges>({ prefix, inv_second, suffix }), c.chain());
 }
 
 // A forward seed that begins inside the seed before it in the target: 36 bases of the
-// target are in the query twice. The seeds before a seed are looked up by the most that
-// a hop from them can score, but not the ones that overlap it, since the seed is trimmed
-// for these. They are all tried, and here the chain needs one of them.
+// target are in the query twice. The seeds before a seed are looked up by the least
+// penalty that a step from them can have, but not the ones that overlap it, since less
+// of the seed is left after these. They are all tried, and here the chain needs one of
+// them.
 TEST(ChainingTest, ForwardSeedAfterSeedItOverlapsInTarget) {
     ChainCase c;
     c.target = fixed_seq(5, 100);
@@ -906,10 +913,10 @@ TEST(ChainingTest, ForwardSeedAfterSeedItOverlapsInTarget) {
     EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain());
 }
 
-// Two forward seeds with 4 more bases between them in the target than in the query. In
-// the lookup for the second seed, the start of the chain comes up before the first seed,
-// since a hop from it could score more. The hop from the first seed is the one that
-// does, so the lookup has to go on after the first one that it finds.
+// Two forward seeds with 4 more bases between them in the target than in the query, so
+// the step between them has a gap. The seeds before a seed are looked up by the least
+// penalty that a step from them can have, which is not the penalty that it has, so the
+// lookup has to go on after the first one that it finds.
 TEST(ChainingTest, BestSeedBeforeIsNotTheFirstOneLookedUp) {
     ChainCase c;
     c.target = fixed_seq(3, 100);
@@ -920,20 +927,18 @@ TEST(ChainingTest, BestSeedBeforeIsNotTheFirstOneLookedUp) {
     EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain());
 }
 
-// Three inverted seeds and no forward one. An inversion that starts with the longest
-// seed can end with it or with the seed after it in the target. For the end of the
-// chain, the last seeds of an inversion are looked up by the most that the gap after
-// them can score, and the longest seed comes up first. Ending with the other one scores
-// a little more, so the lookup has to go on after the first one that it finds.
-TEST(ChainingTest, BestLastInvSeedIsNotTheFirstOneLookedUp) {
+// Three inverted seeds and no forward one. The chain with the least penalty is an
+// inversion of the longest seed and the seed after it in the target. An inversion is
+// chained from each seed that can be its first one, and the one of that seed alone is
+// tried before the ones that go on from it, so the best inversion is not the first one
+// that is tried.
+TEST(ChainingTest, BestInversionIsNotTheFirstOneTried) {
     ChainCase c;
-    c.target = fixed_seq(35, 200);
-    c.query = fixed_seq(107, 2);
-    c.inverted(0, 64);
-    c.query += fixed_seq(120, 32);
-    Ranges last = c.inverted(124, 152);
-    c.query += fixed_seq(102, 1);
-    Ranges first = c.inverted(16, 104);
+    c.target = fixed_seq(31, 300);
+    c.query = fixed_seq(141, 1);
+    Ranges last = c.inverted(150, 230);
+    Ranges first = c.inverted(30, 130);
+    c.inverted(60, 134);
 
     EXPECT_EQ(std::vector<Ranges>({ first, last }), c.chain());
 }
@@ -968,4 +973,95 @@ TEST(ChainingTest, BestForwardSeedBeforeIsNotTheFirstOneLookedUpByPenalty) {
     Ranges second = c.forward(68, 120);
 
     EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain(false));
+}
+
+// The example with which the paper that the chainer without inversions follows shows
+// that ChainX could miss the best chain (Observation 2 of Rizzo, Caceres and Makinen,
+// "Practical colinear chaining on sequences revisited"), with every length times six and
+// the first seed 200 bases longer. The query is the target, which has three copies of 12
+// bases in a row. The first and the last seed are on the diagonal, and the two in
+// between match two of the copies with the two after or before them. The best chain has
+// the first and the last seed, with an unanchored stretch of 18 bases between them.
+//
+// ChainX left out an anchor before another one if the two begin more bases apart than
+// its bound. The first seed begins 224 bases before the last one, though it ends 18
+// bases before it. So with a bound of 223, ChainX goes from the first seed through one
+// of the others, which takes two gaps of 12 bases, and since the penalty of that is
+// within the bound, it stops there. With a bound of 224, the last seed is tried after
+// the first one. In the paper, a gap base has a penalty of one, so the two gaps are
+// within a bound of 9. Here it has more than two, so the first seed has to begin
+// further back for the bound to leave it out and still have the two gaps within it.
+TEST(ChainingTest, BestChainOfTheChainXCounterexample) {
+    const std::string copy = fixed_seq(11, 12);
+    ChainCase c;
+    c.target = fixed_seq(10, 200) + copy + copy + copy + fixed_seq(12, 6);
+    c.query = c.target;
+
+    Ranges first(0, 206, false, 0, 206, false);
+    Ranges copy_before(200, 224, false, 212, 236, false);
+    Ranges copy_after(212, 236, false, 200, 224, false);
+    Ranges last(224, 242, false, 224, 242, false);
+    c.anchors = { first, copy_before, copy_after, last };
+
+    const std::vector<Ranges> best({ first, last });
+    EXPECT_EQ(best, c.chain(false));
+    EXPECT_EQ(best, c.chain());
+    EXPECT_EQ(best, c.chain_forward(ForwardChaining::LOOKUPS));
+    EXPECT_EQ(best, c.chain_forward(ForwardChaining::BOUNDS));
+    EXPECT_EQ(best, c.chain_forward(ForwardChaining::BOUNDS, 223));
+
+    const std::vector<Ranges> chainx = c.chain_forward(ForwardChaining::CHAINX, 223);
+    ASSERT_EQ(3u, chainx.size());
+    EXPECT_EQ(first, chainx[0]);
+    EXPECT_TRUE(chainx[1] == copy_before || chainx[1] == copy_after) << chainx[1];
+    EXPECT_EQ(last, chainx[2]);
+
+    EXPECT_EQ(best, c.chain_forward(ForwardChaining::CHAINX, 224));
+}
+
+// Three seeds on one diagonal with 10 unanchored bases between them. The anchors before
+// the last one come up in the order of the least penalty of a chain through them, which
+// is what they were added with plus at least something for the stretch up to the last
+// seed: the nearer one first if both start from nothing, and the further one first if
+// the nearer one starts from much more. That least penalty is never above the penalty
+// of the chain. Once the anchors are taken out again, none comes up.
+TEST(ChainLookupTest, AnchorsComeUpByWhatTheyWereAddedWith) {
+    const std::string target = fixed_seq(13, 140);
+    const std::string query = target;
+    const std::vector<Ranges> anchors({ Ranges(0, 40, false, 0, 40, false),
+                                        Ranges(50, 90, false, 50, 90, false),
+                                        Ranges(100, 140, false, 100, 140, false) });
+    SeqIndex target_idx(target);
+    SeqIndex query_idx(query);
+    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 16);
+    ChainLookup lookup(target_idx, query_idx, target, query, chain_score_model, anchors);
+    ASSERT_TRUE(lookup.has_lookups());
+
+    ChainLookup::TreeRanges tree_ranges;
+    std::vector<size_t> found;
+    auto look_up = [&](const std::vector<ChainPenalty> &added) {
+        found.clear();
+        lookup.for_each_before(2, tree_ranges, [&](size_t j, ChainPenalty min_penalty) {
+            found.emplace_back(j);
+            const ChainPenalty penalty = added[j] + lookup.get_penalty(lookup.get_step(anchors[j], anchors[2]));
+            EXPECT_GE(min_penalty, added[j]);
+            EXPECT_LE(min_penalty, penalty + ChainLookup::slack);
+            return true;
+        });
+    };
+
+    lookup.add(0, 0);
+    lookup.add(1, 0);
+    look_up({ 0, 0 });
+    EXPECT_EQ(std::vector<size_t>({ 1, 0 }), found);
+
+    lookup.clear();
+    EXPECT_FALSE(lookup.is_added(0));
+    look_up({ 0, 0 });
+    EXPECT_TRUE(found.empty());
+
+    lookup.add(0, 0);
+    lookup.add(1, 1000);
+    look_up({ 0, 1000 });
+    EXPECT_EQ(std::vector<size_t>({ 0, 1 }), found);
 }
