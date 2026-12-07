@@ -68,6 +68,8 @@ add_library(libchraln
     repeat_aligner.cpp
     chaining.cpp
     chaining_score_model.cpp
+    chaining_seqs.cpp
+    chaining_utils.cpp
 )
 target_compile_options(libchraln PRIVATE -Werror)
 target_compile_features(libchraln PRIVATE cxx_std_20)
