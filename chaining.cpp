@@ -6,6 +6,7 @@
 
 #include <array>
 #include <bit>
+#include <future>
 #include <numeric>
 #include <span>
 #include <tuple>
@@ -404,7 +405,10 @@ chain_forward_ranges(const SeqIndex &target_idx,
 // looked at one by one, with the steps between the inverted anchors from the same
 // rows.
 //
-// nthreads is for the chain without inversions only.
+// With more than one thread, what does not depend on each other is done at the same
+// time: before the forward anchors are gone through, the chain without inversions, the
+// two lookups and the bounds of the two sequences, and for a forward anchor, the rows
+// before it if there are many. The chain is the same for any number of threads.
 static std::pair<std::vector<Ranges>, ChainScore>
 chain_inverted_ranges(const SeqIndex &target_idx,
                       const SeqIndex &query_idx,
@@ -421,6 +425,20 @@ chain_inverted_ranges(const SeqIndex &target_idx,
     const ChainPenalty inf = std::numeric_limits<ChainPenalty>::infinity();
     const SOffset target_len = target.size();
     const SOffset query_len = query.size();
+    const size_t num_threads = std::max<size_t>(nthreads, 1);
+
+    // What is started while num_running threads are at work is done on another thread
+    // if there is one left, and when it is asked for if not
+    auto get_launch = [&](size_t num_running) {
+        return num_threads > num_running ? std::launch::async : std::launch::deferred;
+    };
+
+    // The penalty of the best chain without inversions, which no chain with inversions
+    // has more than. It does not depend on anything here
+    std::future<ChainPenalty> max_chain_penalty_found = std::async(get_launch(1), [&] {
+        return -chain_forward_ranges(target_idx, query_idx, target, query, ranges, chain_score_model,
+                                     nthreads, false).second;
+    });
 
     // the forward anchors with the two endpoints, and the inverted anchors, each in the
     // order of their target ends
@@ -456,8 +474,11 @@ chain_inverted_ranges(const SeqIndex &target_idx,
     // The steps and their penalties. Forward anchors are added to fwd_lookup once
     // their penalty is final. The steps between the anchors of an inversion are the
     // ones between forward anchors in the target and the reverse complement of the query
+    std::future<ChainLookup> inv_steps_found = std::async(get_launch(2), [&] {
+        return ChainLookup(target_idx, query_rc_idx, target, query_rc, chain_score_model, inv_rc);
+    });
     ChainLookup fwd_lookup(target_idx, query_idx, target, query, chain_score_model, fwd);
-    const ChainLookup inv_steps(target_idx, query_rc_idx, target, query_rc, chain_score_model, inv_rc);
+    const ChainLookup inv_steps = inv_steps_found.get();
 
     // the penalty of the gaps between the target from t_a to t_b and the query from q_a
     // to q_b, and the same if the query is inverted
@@ -692,13 +713,17 @@ chain_inverted_ranges(const SeqIndex &target_idx,
             q_spans.emplace_back(inv[x].qbegin, inv[x].qend);
         }
 
+        // the two sequences have nothing in common
+        std::future<void> query_bounds_set = std::async(get_launch(2), [&] {
+            set_bounds(query_len, q_slots, q_inv_spans, q_spans, 2, [&](size_t way, SOffset pos) {
+                return way ? inv_steps.get_min_run_rate(true, query_len - 1 - pos)
+                           : fwd_lookup.get_min_run_rate(true, pos);
+            });
+        });
         set_bounds(target_len, t_slots, t_inv_spans, t_spans, 1, [&](size_t, SOffset pos) {
             return fwd_lookup.get_min_run_rate(false, pos);
         });
-        set_bounds(query_len, q_slots, q_inv_spans, q_spans, 2, [&](size_t way, SOffset pos) {
-            return way ? inv_steps.get_min_run_rate(true, query_len - 1 - pos)
-                       : fwd_lookup.get_min_run_rate(true, pos);
-        });
+        query_bounds_set.get();
     }
 
     // the least that the bases from one position to a later one have, which is nothing
@@ -837,9 +862,7 @@ chain_inverted_ranges(const SeqIndex &target_idx,
     // is the least one.
     std::vector<ChainPenalty> max_useful(num_fwd, -inf);
     {
-        const ChainPenalty max_chain_penalty
-            = -chain_forward_ranges(target_idx, query_idx, target, query, ranges, chain_score_model,
-                                    nthreads, false).second;
+        const ChainPenalty max_chain_penalty = max_chain_penalty_found.get();
         assert(max_chain_penalty >= 0);
 
         // with what rounding can add to the sums
@@ -1272,8 +1295,10 @@ chain_inverted_ranges(const SeqIndex &target_idx,
     // The forward anchor before an inversion with the first anchor first of which the
     // gap before ends at t in the target and at q in the query, for which the chain
     // up to there has the least penalty, if that is less than max_penalty. It is
-    // among the first num_final forward anchors, which are final
-    auto get_before = [&](const Ranges &first, SOffset t, SOffset q, size_t num_final, ChainPenalty max_penalty) {
+    // among the first num_final forward anchors, which are final. lookup_ranges is for
+    // the lookup, and is not shared between threads
+    auto get_before = [&](const Ranges &first, SOffset t, SOffset q, size_t num_final, ChainPenalty max_penalty,
+                          ChainLookup::TreeRanges &lookup_ranges) {
         std::pair<ChainPenalty, size_t> before(inf, npos);
         auto try_prev = [&](size_t j, ChainPenalty min_penalty) {
             if (min_penalty - slack > std::min(before.first, max_penalty))
@@ -1292,7 +1317,7 @@ chain_inverted_ranges(const SeqIndex &target_idx,
         };
 
         if (fwd_lookup.has_lookups()) {
-            fwd_lookup.for_each_before(Ranges(t, t, false, q, q, false), tree_ranges, try_prev);
+            fwd_lookup.for_each_before(Ranges(t, t, false, q, q, false), lookup_ranges, try_prev);
         } else {
             for (size_t j = 0; j < num_final; ++j) {
                 if (bests[j].penalty < inf)
@@ -1305,8 +1330,10 @@ chain_inverted_ranges(const SeqIndex &target_idx,
 
     // The inversions of a row before the forward anchor f, with the query as it is in
     // the gaps. best has the least penalty of a chain up to f so far, and max_penalty
-    // is the most that is of use. If one of them gives less than both, best is that
-    auto try_row = [&](Row &row, size_t f, Best &best, ChainPenalty max_penalty) {
+    // is the most that is of use. If one of them gives less than both, best is that.
+    // Of what is shared, only the row is changed, so rows can be tried at the same time
+    auto try_row = [&](Row &row, size_t f, Best &best, ChainPenalty max_penalty,
+                       ChainLookup::TreeRanges &lookup_ranges) {
         const Ranges &next = fwd[f];
         const AnchorBounds &next_bounds = fwd_bounds[f];
         const Ranges &first = inv[row.first];
@@ -1362,13 +1389,13 @@ chain_inverted_ranges(const SeqIndex &target_idx,
                 } else if (!row.trim && !end_trim) {
                     // the same for all forward anchors after
                     if (anchor.before < 0)
-                        std::tie(anchor.before, anchor.prev) = get_before(first, t_in, q_in, f, inf);
+                        std::tie(anchor.before, anchor.prev) = get_before(first, t_in, q_in, f, inf, lookup_ranges);
 
                     penalty += anchor.before;
                     prev = anchor.prev;
                 } else {
                     const auto [before_penalty, before_prev]
-                        = get_before(first, t_in, q_in, f, get_limit() - penalty);
+                        = get_before(first, t_in, q_in, f, get_limit() - penalty, lookup_ranges);
                     penalty += before_penalty;
                     prev = before_prev;
                 }
@@ -1393,6 +1420,59 @@ chain_inverted_ranges(const SeqIndex &target_idx,
                 if (prev < f && bests[prev].penalty < inf && fwd[prev].qend - last.qbegin > next_trim)
                     try_end(fwd[prev].qend - last.qbegin, prev);
             }
+        }
+    };
+
+    // What a thread has for the rows that it tries before a forward anchor: the best
+    // inversion of the ones so far and which of the rows it is of, the one of the row
+    // that it is at, and the ranges of its lookups
+    struct RowThread {
+        Best best;
+        size_t row = 0;
+        Best tried;
+        ChainLookup::TreeRanges lookup_ranges;
+    };
+
+    std::vector<RowThread> row_threads(num_threads);
+    const size_t min_parallel_rows = 64;
+
+    // The same for some rows, on all threads if there are enough of them. Of the rows
+    // that give the least penalty, the first one is kept, as if they were tried in
+    // their order. So a thread that has found an inversion goes on with a limit right
+    // above the penalty with it, and not with that penalty: a row before that one
+    // that gives the same was not found if not
+    auto try_rows = [&](const std::vector<Row*> &tried_rows, size_t f, Best &best, ChainPenalty max_penalty) {
+        const size_t num_used = tried_rows.size() < min_parallel_rows ? 1 : num_threads;
+        for (size_t t = 0; t < num_used; ++t) {
+            row_threads[t].best.penalty = best.penalty;
+            row_threads[t].row = npos;
+        }
+
+        #pragma omp parallel for num_threads(num_used) schedule(dynamic) if(num_used > 1)
+        for (size_t i = 0; i < tried_rows.size(); ++i) {
+            RowThread &thread = row_threads[omp_get_thread_num()];
+            const ChainPenalty limit = thread.row == npos ? thread.best.penalty
+                                                          : std::nextafter(thread.best.penalty, inf);
+            thread.tried.penalty = limit;
+            try_row(*tried_rows[i], f, thread.tried, max_penalty, thread.lookup_ranges);
+            if (thread.tried.penalty < limit && (thread.tried.penalty < thread.best.penalty || i < thread.row)) {
+                std::swap(thread.best, thread.tried);
+                thread.row = i;
+            }
+        }
+
+        RowThread *least = nullptr;
+        for (size_t t = 0; t < num_used; ++t) {
+            RowThread &thread = row_threads[t];
+            if (thread.row != npos && (!least || std::tie(thread.best.penalty, thread.row)
+                                                    < std::tie(least->best.penalty, least->row)))
+                least = &thread;
+        }
+
+        if (least) {
+            best.penalty = least->best.penalty;
+            best.last = least->best.last;
+            std::swap(best.inv, least->best.inv);
         }
     };
 
@@ -1564,6 +1644,7 @@ chain_inverted_ranges(const SeqIndex &target_idx,
     add_final(0);
 
     std::vector<size_t> prevs;
+    std::vector<Row*> tried_rows;
     ProgressBar progress_bar(num_fwd, "Chaining", std::cerr, !show_progress);
     for (size_t f = 1; f < num_fwd; ++f) {
         ++progress_bar;
@@ -1629,12 +1710,13 @@ chain_inverted_ranges(const SeqIndex &target_idx,
                         && row.min_by_query_shift + min_by_query + shifts.query - slack < get_limit();
             };
 
+            tried_rows.clear();
             row_tree.for_each_best(0, num_inv_before, row_ranges, [&](size_t x, ChainPenalty value) {
                 if (min_by_target - value - slack >= get_limit())
                     return false;
 
                 if (can_be_less(rows[x]))
-                    try_row(rows[x], f, best, max_penalty);
+                    tried_rows.emplace_back(&rows[x]);
 
                 return true;
             });
@@ -1644,10 +1726,11 @@ chain_inverted_ranges(const SeqIndex &target_idx,
 
                 Row &row = prev_rows[r];
                 if (row.first < num_inv_before && can_be_less(row))
-                    try_row(row, f, best, max_penalty);
+                    tried_rows.emplace_back(&row);
 
                 return true;
             });
+            try_rows(tried_rows, f, best, max_penalty);
 
             // the rows of the first anchors that this forward anchor trims
             for (uint32_t x : firsts_at_next[f]) {
@@ -1667,7 +1750,7 @@ chain_inverted_ranges(const SeqIndex &target_idx,
                 if (next_row.min_before + min_open_penalty
                         + get_min_between(inv_bounds[x].t_end.uncovered, next_bounds.t_begin.uncovered)
                         - slack < get_limit())
-                    try_row(next_row, f, best, max_penalty);
+                    try_row(next_row, f, best, max_penalty, tree_ranges);
             }
         }
 
