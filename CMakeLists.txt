@@ -139,3 +139,24 @@ target_link_libraries(unit_tests
 
 include(GoogleTest)
 gtest_discover_tests(unit_tests)
+
+message(STATUS "Setting up Google Benchmark")
+set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+# the compile options above are for all targets, and the library does not build with
+# all of their warnings as errors
+set(BENCHMARK_ENABLE_WERROR OFF CACHE BOOL "" FORCE)
+add_subdirectory(benchmark)
+
+add_executable(benchmarks
+    tests/benchmark_chaining.cpp
+)
+
+target_compile_options(benchmarks PRIVATE -Werror)
+target_compile_features(benchmarks PRIVATE cxx_std_20)
+target_include_directories(benchmarks PRIVATE ${CMAKE_SOURCE_DIR})
+
+target_link_libraries(benchmarks
+    benchmark::benchmark_main
+    libchraln
+)

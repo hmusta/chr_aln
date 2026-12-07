@@ -10,3 +10,6 @@
 [submodule "mummer"]
 	path = mummer
 	url = https://github.com/hmusta/mummer
+[submodule "benchmark"]
+	path = benchmark
+	url = https://github.com/google/benchmark
