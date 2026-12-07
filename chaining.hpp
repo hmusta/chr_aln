@@ -16,33 +16,6 @@
 #include <cassert>
 #include <cstddef>
 
-void print_chain(std::ostream &out,
-                 std::string_view theader,
-                 std::string_view target,
-                 std::string_view qheader,
-                 std::string_view query,
-                 const std::vector<Ranges> &chain,
-                 ChainScore chain_score);
-
-
-std::tuple<bool, std::string_view, std::string_view, SOffset, SOffset, SOffset, SOffset>
-extract_gap_seqs_continue(std::string_view target,
-                          std::string_view query,
-                          std::string_view query_rc,
-                          const std::vector<Ranges>& best_chain,
-                          size_t i);
-
-template <bool is_close>
-std::tuple<bool, std::string_view, std::string_view, std::string_view, SOffset, SOffset, SOffset, SOffset>
-extract_gap_seqs_switch(std::string_view target,
-                        std::string_view query,
-                        std::string_view query_rc,
-                        const std::vector<Ranges>& ranges,
-                        size_t i_prev,
-                        size_t i_start,
-                        size_t i_end,
-                        size_t i_next = nidx);
-
 // How chain_forward_ranges() finds its chain. All of them have passes with a bound on the
 // penalty of the chain, which is raised until the chain is within it. LOOKUPS and BOUNDS
 // give the chain with the least penalty: LOOKUPS is the one to use, and BOUNDS has the
@@ -95,6 +68,33 @@ void reseed_large_gaps(const SeqIndex &target_idx,
                        bool show_progress = false,
                        bool show_progress_per_chaining = false,
                        bool verbose = false);
+
+void print_chain(std::ostream &out,
+                 std::string_view theader,
+                 std::string_view target,
+                 std::string_view qheader,
+                 std::string_view query,
+                 const std::vector<Ranges> &chain,
+                 ChainScore chain_score);
+
+
+std::tuple<bool, std::string_view, std::string_view, SOffset, SOffset, SOffset, SOffset>
+extract_gap_seqs_continue(std::string_view target,
+                          std::string_view query,
+                          std::string_view query_rc,
+                          const std::vector<Ranges>& best_chain,
+                          size_t i);
+
+template <bool is_close>
+std::tuple<bool, std::string_view, std::string_view, std::string_view, SOffset, SOffset, SOffset, SOffset>
+extract_gap_seqs_switch(std::string_view target,
+                        std::string_view query,
+                        std::string_view query_rc,
+                        const std::vector<Ranges>& ranges,
+                        size_t i_prev,
+                        size_t i_start,
+                        size_t i_end,
+                        size_t i_next = nidx);
 
 std::pair<Diag, Diag> compute_diag(const std::string& target,
                                    const std::string& query,

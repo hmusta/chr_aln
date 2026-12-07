@@ -209,7 +209,7 @@ class ChainLookup {
             return 0;
 
         return 2 * (chain_score_model_.m - chain_score_model_.x)
-                * (chain_score_model_.get_match_mismatch_estimate(len - 1).second + 1);
+                * (chain_score_model_.get_mismatch_estimate(len - 1) + 1);
     }
 
     // the gap penalty without the entropy of the bases in the gap, which is never negative

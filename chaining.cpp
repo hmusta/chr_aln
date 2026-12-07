@@ -95,8 +95,8 @@ chain_forward_ranges(const SeqIndex &target_idx,
                         && chain_score_model.open >= 0 && chain_score_model.c2 >= 0
                         && chain_score_model.m >= chain_score_model.x;
     for (size_t len = 1; has_window && len < chain_score_model.est_mismatches.size() + 2; ++len) {
-        has_window = chain_score_model.get_match_mismatch_estimate(len).second
-                        >= chain_score_model.get_match_mismatch_estimate(len - 1).second;
+        has_window = chain_score_model.get_mismatch_estimate(len)
+                        >= chain_score_model.get_mismatch_estimate(len - 1);
     }
 
     // No step from an anchor that ends dist bases before another one begins in the

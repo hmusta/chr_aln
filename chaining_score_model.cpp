@@ -262,10 +262,9 @@ ChainScoreModel::ChainScoreModel(const ScoreModel &score_model,
     xx = lsub_rate - l2alph_size_m1;
 }
 
-std::pair<long double, long double>
-ChainScoreModel::get_match_mismatch_estimate(size_t len) const {
+long double ChainScoreModel::get_mismatch_estimate(size_t len) const {
     if (!len)
-        return std::make_pair(0.0L, 0.0L);
+        return 0;
 
     size_t n = len + min_len;
     size_t nest_idx = std::min(n, est_mismatches.size() - 1);
@@ -273,17 +272,15 @@ ChainScoreModel::get_match_mismatch_estimate(size_t len) const {
     long double est_nmm = est_mismatches[nest_idx] + c2 * (n - nest_idx);
     assert(est_nmm <= len);
 
-    long double est_nm = static_cast<long double>(len) - est_nmm;
-
-    return std::make_pair(est_nm, est_nmm);
+    return est_nmm;
 }
 
 ChainScore ChainScoreModel::get_mismatch_score_logodds(const SeqIndex &idx, std::string_view seq) const {
     if (seq.empty())
         return 0;
 
-    auto [est_nm, est_nmm] = get_match_mismatch_estimate(seq.size() - 1);
-    est_nmm += 1.0L;
+    long double est_nmm = get_mismatch_estimate(seq.size() - 1) + 1;
+    long double est_nm = static_cast<long double>(seq.size() - 1) - est_nmm;
 
     return est_nmm * x + est_nm * m + idx.get_entropy(seq);
 }
@@ -307,9 +304,7 @@ ChainPenalty ChainScoreModel::get_mismatch_penalty(const SeqIndex &idx, std::str
     if (seq.empty())
         return 0;
 
-    auto [est_nm, est_nmm] = get_match_mismatch_estimate(seq.size() - 1);
-    est_nmm += 1.0L;
-
+    long double est_nmm = get_mismatch_estimate(seq.size() - 1) + 1;
     long double p = (m - x) * est_nmm * 2;
     assert(p >= 0);
     return p;

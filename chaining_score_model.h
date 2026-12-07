@@ -46,7 +46,7 @@ struct ChainScoreModel {
                                           size_t long_indel_cutoff,
                                           bool verbose = false) const;
 
-    std::pair<long double, long double> get_match_mismatch_estimate(size_t len) const;
+    long double get_mismatch_estimate(size_t len) const;
 
     ChainScore get_mismatch_score_logodds(const SeqIndex &idx, std::string_view seq) const;
     ChainScore get_match_score_logodds(const SeqIndex &idx, std::string_view seq) const;
