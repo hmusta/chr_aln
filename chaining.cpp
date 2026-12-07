@@ -401,14 +401,14 @@ chain_forward_ranges(const SeqIndex &target_idx,
 // With the query as it is in the gaps, the gap before an inversion does not depend on
 // next and the gap after it does not depend on prev, so the chains of inverted anchors
 // from each first anchor are shared by all forward anchors, see Row. With the query
-// inverted in the gaps, each gap depends on both, so the pairs of forward anchors are
-// looked at one by one, with the steps between the inverted anchors from the same
-// rows.
+// inverted in the gaps, each gap depends on both, so each pair of forward anchors is
+// looked at, with the steps between the inverted anchors from the same rows.
 //
 // With more than one thread, what does not depend on each other is done at the same
 // time: before the forward anchors are gone through, the chain without inversions, the
 // two lookups and the bounds of the two sequences, and for a forward anchor, the rows
-// before it if there are many. The chain is the same for any number of threads.
+// before it and the pairs with it if there are many. The chain is the same for any
+// number of threads.
 static std::pair<std::vector<Ranges>, ChainScore>
 chain_inverted_ranges(const SeqIndex &target_idx,
                       const SeqIndex &query_idx,
@@ -1423,49 +1423,77 @@ chain_inverted_ranges(const SeqIndex &target_idx,
         }
     };
 
-    // What a thread has for the rows that it tries before a forward anchor: the best
-    // inversion of the ones so far and which of the rows it is of, the one of the row
-    // that it is at, and the ranges of its lookups
-    struct RowThread {
+    // What a thread has for what it tries before a forward anchor, rows or pairs: the
+    // best inversion of the ones so far and which of them it is of, and the one of what
+    // it is at. For a row, the ranges of its lookups, and for a pair, where each
+    // inverted anchor is among the ones of the pair, and the row of a first anchor that
+    // the pair trims
+    struct Thread {
         Best best;
-        size_t row = 0;
+        size_t item = 0;
         Best tried;
         ChainLookup::TreeRanges lookup_ranges;
+        std::vector<uint32_t> pair_slots;
+        Row pair_row;
     };
 
-    std::vector<RowThread> row_threads(num_threads);
+    std::vector<Thread> threads(num_threads);
+    for (Thread &thread : threads) {
+        thread.pair_slots.resize(num_inv);
+    }
+
+    // how many rows, and how many pairs, there have to be for all threads
     const size_t min_parallel_rows = 64;
+    const size_t min_parallel_pairs = 16;
 
-    // The same for some rows, on all threads if there are enough of them. Of the rows
-    // that give the least penalty, the first one is kept, as if they were tried in
-    // their order. So a thread that has found an inversion goes on with a limit right
-    // above the penalty with it, and not with that penalty: a row before that one
-    // that gives the same was not found if not
-    auto try_rows = [&](const std::vector<Row*> &tried_rows, size_t f, Best &best, ChainPenalty max_penalty) {
-        const size_t num_used = tried_rows.size() < min_parallel_rows ? 1 : num_threads;
-        for (size_t t = 0; t < num_used; ++t) {
-            row_threads[t].best.penalty = best.penalty;
-            row_threads[t].row = npos;
-        }
-
-        #pragma omp parallel for num_threads(num_used) schedule(dynamic) if(num_used > 1)
-        for (size_t i = 0; i < tried_rows.size(); ++i) {
-            RowThread &thread = row_threads[omp_get_thread_num()];
-            const ChainPenalty limit = thread.row == npos ? thread.best.penalty
-                                                          : std::nextafter(thread.best.penalty, inf);
-            thread.tried.penalty = limit;
-            try_row(*tried_rows[i], f, thread.tried, max_penalty, thread.lookup_ranges);
-            if (thread.tried.penalty < limit && (thread.tried.penalty < thread.best.penalty || i < thread.row)) {
-                std::swap(thread.best, thread.tried);
-                thread.row = i;
+    // Calls run with each of num things and the thread that it is on: on all threads
+    // if there are min_parallel of them, and on this one if not
+    auto run_all = [&](size_t num, size_t min_parallel, const auto &run) {
+        if (num_threads == 1 || num < min_parallel) {
+            for (size_t i = 0; i < num; ++i) {
+                run(i, threads[0]);
             }
+
+            return;
         }
 
-        RowThread *least = nullptr;
-        for (size_t t = 0; t < num_used; ++t) {
-            RowThread &thread = row_threads[t];
-            if (thread.row != npos && (!least || std::tie(thread.best.penalty, thread.row)
-                                                    < std::tie(least->best.penalty, least->row)))
+        #pragma omp parallel for num_threads(num_threads) schedule(dynamic)
+        for (size_t i = 0; i < num; ++i) {
+            run(i, threads[omp_get_thread_num()]);
+        }
+    };
+
+    // Tries num things before a forward anchor, each of which can give an inversion
+    // with less than best, on all threads if there are min_parallel of them. try_one
+    // gets which of them and the thread, and tries it with what the thread has as
+    // tried for best. Of the ones that give the least penalty, the first is kept, as
+    // if they were tried in their order. So a thread that has found an inversion goes
+    // on with a limit right above the penalty with it, and not with that penalty: one
+    // before it that gives the same was not found if not
+    auto try_all = [&](size_t num, size_t min_parallel, Best &best, const auto &try_one) {
+        if (!num)
+            return;
+
+        for (Thread &thread : threads) {
+            thread.best.penalty = best.penalty;
+            thread.item = npos;
+        }
+
+        run_all(num, min_parallel, [&](size_t i, Thread &thread) {
+            const ChainPenalty limit = thread.item == npos ? thread.best.penalty
+                                                           : std::nextafter(thread.best.penalty, inf);
+            thread.tried.penalty = limit;
+            try_one(i, thread);
+            if (thread.tried.penalty < limit && (thread.tried.penalty < thread.best.penalty || i < thread.item)) {
+                std::swap(thread.best, thread.tried);
+                thread.item = i;
+            }
+        });
+
+        Thread *least = nullptr;
+        for (Thread &thread : threads) {
+            if (thread.item != npos && (!least || std::tie(thread.best.penalty, thread.item)
+                                                    < std::tie(least->best.penalty, least->item)))
                 least = &thread;
         }
 
@@ -1478,117 +1506,146 @@ chain_inverted_ranges(const SeqIndex &target_idx,
 
     // An inverted anchor between two forward anchors that can be in an inversion between
     // them: which one it is, what is trimmed off it as the first and as the last anchor
-    // and whether it can be these, and the penalty of the gap after it if it is the
-    // last one and the query is inverted in the gaps, which is negative as long as it
-    // was not asked for
+    // and whether it can be these, and the penalties of the gap before it if it is the
+    // first one and of the gap after it if it is the last one, with the query inverted
+    // in the gaps. The first is inf if no inversion from it can give less, and the
+    // second is negative as long as it was not asked for
     struct PairAnchor {
         uint32_t x;
         Trims trims;
+        ChainPenalty start_penalty;
         ChainPenalty end_penalty;
     };
 
-    // The anchors of the pair that is looked at, where each of them is among these,
-    // and the row of a first anchor that the pair trims
-    std::vector<uint32_t> between;
-    std::vector<PairAnchor> pair_anchors;
-    std::vector<uint32_t> pair_slots(num_inv);
-    Row pair_row;
+    // A pair of forward anchors that is looked at: the first of the two, the inverted
+    // anchors between them, and the ones of these that can be first or last
+    struct Pair {
+        size_t f_prev = 0;
+        std::vector<uint32_t> between;
+        std::vector<PairAnchor> anchors;
+    };
 
-    // The inversions between the forward anchors f_prev and f with the query inverted
-    // in the gaps. Then the gap before one is between the target up to its first
-    // anchor and the query after that anchor, and the gap after it between the target
-    // from its last anchor and the query before that anchor. Both depend on both
-    // forward anchors, so each pair is looked at, but the steps between the anchors do
-    // not, and are the ones of the rows. best has the least penalty of a chain up to f
-    // so far, and max_penalty is the most that is of use. If one of the inversions
-    // gives less than both, best is that
-    auto try_between = [&](size_t f_prev, size_t f, Best &best, ChainPenalty max_penalty) {
-        const Ranges &prev = fwd[f_prev];
+    // The least that the gaps of an inversion between the forward anchors f_prev and f
+    // have at an inverted anchor with the query inverted in them, by the target and by
+    // the query: the gap before it as the first anchor, the gap after it as the last
+    // one, and what is after it as the first one, which has the target from where it
+    // ends to f, and the query from f_prev to where it begins
+    auto get_min_pair_start = [&](size_t f_prev, size_t f, uint32_t x) {
+        return std::max(get_min_between(fwd_bounds[f_prev].t_end.all, inv_bounds[x].t_begin.all),
+                        get_min_between(inv_bounds[x].q_end.all, fwd_bounds[f].q_begin.all));
+    };
+
+    auto get_min_pair_end = [&](size_t f_prev, size_t f, uint32_t x) {
+        return std::max(get_min_between(inv_bounds[x].t_end.all, fwd_bounds[f].t_begin.all),
+                        get_min_between(fwd_bounds[f_prev].q_end.all, inv_bounds[x].q_begin.all));
+    };
+
+    auto get_min_pair_rest = [&](size_t f_prev, size_t f, uint32_t x) {
+        return std::max(get_min_between(inv_bounds[x].t_end.uncovered, fwd_bounds[f].t_begin.uncovered),
+                        get_min_between(fwd_bounds[f_prev].q_end.uncovered, inv_bounds[x].q_begin.uncovered));
+    };
+
+    // The inversions between two forward anchors with the query inverted in the gaps.
+    // Then the gap before one is between the target up to its first anchor and the
+    // query after that anchor, and the gap after it between the target from its last
+    // anchor and the query before that anchor. Both depend on both forward anchors, so
+    // each pair is looked at, but the steps between the anchors do not, and are the
+    // ones of the rows. So that pairs can be looked at at the same time, this is in
+    // three steps: the anchors of each pair and the gaps before the first ones, then
+    // the rows that the pairs share, each built once for the most that a pair needs it
+    // for, and then the inversions of each pair, for which nothing that is shared is
+    // changed.
+    //
+    // The first step for a pair before the forward anchor f. limit is what an
+    // inversion between the two has to have less than
+    auto set_pair_anchors = [&](Pair &pair, size_t f, ChainPenalty limit) {
+        const Ranges &prev = fwd[pair.f_prev];
         const Ranges &next = fwd[f];
+        pair.between.clear();
+        pair.anchors.clear();
         if (prev.rend >= next.rbegin || prev.qend >= next.qbegin)
             return;
+
+        // An anchor of an inversion between the two ends after prev ends in the
+        // query, and begins before next begins there: if not, all of it is trimmed off
+        for_each_inv_within(inv_before[pair.f_prev], inv_before[f], prev.qend - max_inv_len + 1, next.qbegin,
+                            [&](uint32_t x) {
+            if (inv[x].qend > prev.qend)
+                pair.between.emplace_back(x);
+        });
+        std::sort(pair.between.begin(), pair.between.end());
+        for (uint32_t x : pair.between) {
+            const Trims trims = get_trims(prev, next, inv[x]);
+            if (trims.can_start || trims.can_end)
+                pair.anchors.emplace_back(x, trims, inf, -1);
+        }
+
+        for (PairAnchor &start : pair.anchors) {
+            if (!start.trims.can_start)
+                continue;
+
+            const Ranges &first = inv[start.x];
+            const ChainPenalty open_penalty = chain_score_model.get_inv_penalty(first.size(), true);
+            const ChainPenalty min_rest = get_min_pair_rest(pair.f_prev, f, start.x);
+            if (open_penalty + get_min_pair_start(pair.f_prev, f, start.x) + min_rest - slack >= limit)
+                continue;
+
+            const ChainPenalty start_penalty = get_inv_start_penalty(prev, next, first, start.trims.start);
+            if (open_penalty + start_penalty + min_rest - slack < limit)
+                start.start_penalty = start_penalty;
+        }
+    };
+
+    // The last step for a pair before the forward anchor f, on a thread. best has the
+    // least penalty of a chain up to f so far, and max_penalty is the most that is of
+    // use. If one of the inversions gives less than both, best is that
+    auto try_pair = [&](Pair &pair, size_t f, Best &best, ChainPenalty max_penalty, Thread &thread) {
+        const size_t f_prev = pair.f_prev;
+        const Ranges &prev = fwd[f_prev];
+        const Ranges &next = fwd[f];
 
         // what the inversion alone has to have less than
         auto get_limit = [&] { return std::min(best.penalty, max_penalty) - bests[f_prev].penalty; };
 
-        // An anchor of an inversion between the two ends after prev ends in the
-        // query, and begins before next begins there: if not, all of it is trimmed off
-        between.clear();
-        for_each_inv_within(inv_before[f_prev], inv_before[f], prev.qend - max_inv_len + 1, next.qbegin,
-                            [&](uint32_t x) {
-            if (inv[x].qend > prev.qend)
-                between.emplace_back(x);
-        });
-        std::sort(between.begin(), between.end());
-        pair_anchors.clear();
-        for (uint32_t x : between) {
-            const Trims trims = get_trims(prev, next, inv[x]);
-            if (trims.can_start || trims.can_end) {
-                pair_slots[x] = pair_anchors.size();
-                pair_anchors.emplace_back(x, trims, -1);
-            }
+        for (uint32_t slot = 0; slot < pair.anchors.size(); ++slot) {
+            thread.pair_slots[pair.anchors[slot].x] = slot;
         }
 
-        // the least that the gaps have at an anchor, by the target and by the query
-        const AnchorBounds &prev_bounds = fwd_bounds[f_prev];
-        const AnchorBounds &next_bounds = fwd_bounds[f];
-        auto get_min_start = [&](uint32_t x) {
-            return std::max(get_min_between(prev_bounds.t_end.all, inv_bounds[x].t_begin.all),
-                            get_min_between(inv_bounds[x].q_end.all, next_bounds.q_begin.all));
-        };
+        for (const PairAnchor &start : pair.anchors) {
+            const ChainPenalty start_penalty = start.start_penalty;
+            if (start_penalty == inf)
+                continue;
 
-        auto get_min_end = [&](uint32_t x) {
-            return std::max(get_min_between(inv_bounds[x].t_end.all, next_bounds.t_begin.all),
-                            get_min_between(prev_bounds.q_end.all, inv_bounds[x].q_begin.all));
-        };
-
-        // What is after a first anchor has the target from where it ends to next, and
-        // the query from prev to where it begins
-        auto get_min_rest = [&](uint32_t x) {
-            return std::max(get_min_between(inv_bounds[x].t_end.uncovered, next_bounds.t_begin.uncovered),
-                            get_min_between(prev_bounds.q_end.uncovered, inv_bounds[x].q_begin.uncovered));
-        };
-
-        for (const PairAnchor &start : pair_anchors) {
             const Ranges &first = inv[start.x];
-            const SOffset start_trim = start.trims.start;
-            const ChainPenalty open_penalty = chain_score_model.get_inv_penalty(first.size(), true);
-            if (!start.trims.can_start)
-                continue;
-
-            const ChainPenalty min_rest = get_min_rest(start.x);
-            if (open_penalty + get_min_start(start.x) + min_rest - slack >= get_limit())
-                continue;
-
-            const ChainPenalty start_penalty = get_inv_start_penalty(prev, next, first, start_trim);
-            if (open_penalty + start_penalty + min_rest - slack >= get_limit())
+            if (chain_score_model.get_inv_penalty(first.size(), true) + start_penalty
+                    + get_min_pair_rest(f_prev, f, start.x) - slack >= get_limit())
                 continue;
 
             // The row of the first anchor. If it is trimmed, that is one for this
             // pair, of the anchors of the pair
-            Row *row = &rows[start.x];
-            if (start_trim) {
-                row = &pair_row;
-                row->first = start.x;
-                row->trim = start_trim;
-                start_row(*row, get_limit() - start_penalty);
-                for (uint32_t x : between) {
+            const Row *row = &rows[start.x];
+            if (start.trims.start) {
+                thread.pair_row.first = start.x;
+                thread.pair_row.trim = start.trims.start;
+                start_row(thread.pair_row, get_limit() - start_penalty);
+                for (uint32_t x : pair.between) {
                     if (x > start.x)
-                        add_to_row(*row, x);
+                        add_to_row(thread.pair_row, x);
                 }
-            } else {
-                extend_row(*row, inv_before[f], get_limit() - start_penalty);
+
+                row = &thread.pair_row;
             }
 
             for (uint32_t k = 0; k < row->anchors.size() && row->anchors[k].x < inv_before[f]; ++k) {
                 // the last anchor is one of the pair that can be that
                 const uint32_t x = row->anchors[k].x;
-                const uint32_t slot = pair_slots[x];
-                if (slot >= pair_anchors.size() || pair_anchors[slot].x != x || !pair_anchors[slot].trims.can_end
-                        || start_penalty + row->anchors[k].penalty + get_min_end(x) - slack >= get_limit())
+                const uint32_t slot = thread.pair_slots[x];
+                if (slot >= pair.anchors.size() || pair.anchors[slot].x != x || !pair.anchors[slot].trims.can_end
+                        || start_penalty + row->anchors[k].penalty + get_min_pair_end(f_prev, f, x) - slack
+                            >= get_limit())
                     continue;
 
-                PairAnchor &end = pair_anchors[slot];
+                PairAnchor &end = pair.anchors[slot];
                 const auto [penalty, before] = get_row_end(*row, k, end.trims.end);
                 if (start_penalty + penalty >= get_limit())
                     continue;
@@ -1603,6 +1660,53 @@ chain_inverted_ranges(const SeqIndex &target_idx,
                 best.last = f_prev;
                 get_row_anchors(*row, k, before, best.inv);
             }
+        }
+    };
+
+    // The three steps for the pairs of each of some forward anchors and the forward
+    // anchor f, a number of pairs at a time, which is the most that are kept. The rows
+    // are built for what the pairs can need them for at most, which is known before
+    // any of the pairs is tried. If the pairs are not for all threads, that is one
+    // pair at a time, so that each pair has the limit that the ones before it leave
+    std::vector<Pair> pairs;
+    std::vector<ChainPenalty> row_budgets(num_inv, -inf);
+    std::vector<uint32_t> pair_rows;
+    const size_t max_pairs = 256;
+    auto try_pairs = [&](const std::vector<size_t> &f_prevs, size_t f, Best &best, ChainPenalty max_penalty) {
+        const size_t num_at_once = num_threads == 1 || f_prevs.size() < min_parallel_pairs ? 1 : max_pairs;
+        for (size_t begin = 0; begin < f_prevs.size(); begin += num_at_once) {
+            const size_t num = std::min(num_at_once, f_prevs.size() - begin);
+            const ChainPenalty limit = std::min(best.penalty, max_penalty);
+            if (pairs.size() < num)
+                pairs.resize(num);
+
+            run_all(num, min_parallel_pairs, [&](size_t i, Thread&) {
+                pairs[i].f_prev = f_prevs[begin + i];
+                set_pair_anchors(pairs[i], f, limit - bests[pairs[i].f_prev].penalty);
+            });
+
+            pair_rows.clear();
+            for (size_t i = 0; i < num; ++i) {
+                for (const PairAnchor &start : pairs[i].anchors) {
+                    if (start.start_penalty == inf || start.trims.start)
+                        continue;
+
+                    if (row_budgets[start.x] == -inf)
+                        pair_rows.emplace_back(start.x);
+
+                    row_budgets[start.x] = std::max(row_budgets[start.x], limit - bests[pairs[i].f_prev].penalty
+                                                                            - start.start_penalty);
+                }
+            }
+
+            run_all(pair_rows.size(), min_parallel_rows, [&](size_t i, Thread&) {
+                extend_row(rows[pair_rows[i]], inv_before[f], row_budgets[pair_rows[i]]);
+                row_budgets[pair_rows[i]] = -inf;
+            });
+
+            try_all(num, min_parallel_pairs, best, [&](size_t i, Thread &thread) {
+                try_pair(pairs[i], f, thread.tried, max_penalty, thread);
+            });
         }
     };
 
@@ -1730,7 +1834,9 @@ chain_inverted_ranges(const SeqIndex &target_idx,
 
                 return true;
             });
-            try_rows(tried_rows, f, best, max_penalty);
+            try_all(tried_rows.size(), min_parallel_rows, best, [&](size_t i, Thread &thread) {
+                try_row(*tried_rows[i], f, thread.tried, max_penalty, thread.lookup_ranges);
+            });
 
             // the rows of the first anchors that this forward anchor trims
             for (uint32_t x : firsts_at_next[f]) {
@@ -1765,21 +1871,16 @@ chain_inverted_ranges(const SeqIndex &target_idx,
                 if (min_after - value - slack >= get_limit())
                     return false;
 
-                prevs.emplace_back(before);
+                if (inv_before[before] < num_inv_before
+                        && bests[before].penalty + min_open_penalty + get_min_step(before, f).inverted - slack
+                            < get_limit())
+                    prevs.emplace_back(before);
+
                 return true;
             });
         }
 
-        // they are in the order of what they have at least by the target
-        for (size_t before : prevs) {
-            if (bests[before].penalty + min_after - fwd_bounds[before].t_end.uncovered - slack >= get_limit())
-                break;
-
-            if (inv_before[before] < num_inv_before
-                    && bests[before].penalty + min_open_penalty + get_min_step(before, f).inverted - slack
-                        < get_limit())
-                try_between(before, f, best, max_penalty);
-        }
+        try_pairs(prevs, f, best, max_penalty);
 
         // no chain through it is the best one
         if (best.penalty > max_penalty) {
