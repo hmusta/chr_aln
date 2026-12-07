@@ -1022,6 +1022,63 @@ TEST(ChainingTest, BestChainOfTheChainXCounterexample) {
     EXPECT_EQ(best, c.chain_forward(ForwardChaining::CHAINX, 224));
 }
 
+// Two forward seeds with 160 bases of the query between them that are all the same
+// base. A gap of such bases has much less than a gap of as many other bases, and less
+// than a stretch of that many, so what is taken as the least that the two seeds can
+// have between them must not be more than that. If it is, a chain through both seems
+// to have more than the best chain without inversions, and they are left out.
+TEST(ChainingTest, GapOfOneRepeatedBaseInQueryIsNotRuledOut) {
+    ChainCase c;
+    c.target = fixed_seq(1, 80);
+    c.inverted(8, 32);
+    Ranges first = c.forward(0, 40);
+    c.query += std::string(160, 'A');
+    Ranges second = c.forward(40, 80);
+
+    EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain(false));
+    EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain());
+}
+
+// the same with the bases in the target
+TEST(ChainingTest, GapOfOneRepeatedBaseInTargetIsNotRuledOut) {
+    ChainCase c;
+    c.target = fixed_seq(1, 40) + std::string(160, 'A') + fixed_seq(2, 40);
+    c.inverted(8, 32);
+    Ranges first = c.forward(0, 40);
+    Ranges second = c.forward(200, 240);
+
+    EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain(false));
+    EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain());
+}
+
+// A gap has at least get_min_run_base() plus the sum of get_min_run_rate() over the
+// bases that are gapped in it, for each run of bases of a target that has bases of all
+// kinds and bases that repeat, and the same for the query.
+TEST(ChainLookupTest, GapHasAtLeastTheRatesOfItsBases) {
+    const std::string target = fixed_seq(5, 20) + std::string(12, 'A') + "CACACACACA" + fixed_seq(6, 8);
+    const std::string query = fixed_seq(7, 10) + "GTTGTTGTTGTT" + fixed_seq(8, 10);
+    const std::vector<Ranges> anchors;
+    SeqIndex target_idx(target);
+    SeqIndex query_idx(query);
+    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 16);
+    ChainLookup lookup(target_idx, query_idx, target, query, chain_score_model, anchors);
+    ASSERT_LT(0, lookup.get_min_run_base());
+
+    for (bool in_query : { false, true }) {
+        const std::string_view seq = in_query ? query : target;
+        for (size_t begin = 0; begin < seq.size(); ++begin) {
+            ChainPenalty min_penalty = lookup.get_min_run_base();
+            for (size_t end = begin + 1; end <= seq.size(); ++end) {
+                min_penalty += lookup.get_min_run_rate(in_query, end - 1);
+                const std::string_view run = seq.substr(begin, end - begin);
+                const ChainStep step{ in_query ? std::string_view() : run, in_query ? run : std::string_view(), 0 };
+                EXPECT_LE(min_penalty, lookup.get_penalty(step) + ChainLookup::slack)
+                    << in_query << " " << begin << " " << end;
+            }
+        }
+    }
+}
+
 // Three seeds on one diagonal with 10 unanchored bases between them. The anchors before
 // the last one come up in the order of the least penalty of a chain through them, which
 // is what they were added with plus at least something for the stretch up to the last

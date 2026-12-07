@@ -217,35 +217,32 @@ class ChainLookup {
         return gap_edits ? chain_score_model_.m * gap_edits - chain_score_model_.get_gap_score(gap_edits) * 2 : 0;
     }
 
-    // A base of the target, or of the query if in_query, that is in no anchor of a chain
-    // is in the gaps of one of its steps. Of the longer one of the two gaps of a step,
-    // the first bases are the ones that are gapped, and all other bases of the two are
-    // in the unanchored stretch.
-    //
-    // A stretch has at least stretch_rate per base. What is gapped has gap_base,
-    // gap_slope per base, and the entropy of the bases, which is at least the sum of
-    // what each one adds to it but for the first one and the last entropy_k ones. So a
-    // base that is gapped has at least gap_slope plus what it adds to the entropy, if
-    // gap_base makes up for the bases that the entropy leaves out at the stretch rate.
-    // If it does not, or if what a base adds can be negative, the entropy is left out
-    // for all bases. And if a gap can have less than gap_base and gap_slope per base
-    // give it, a base has nothing.
-    //
-    // This is the lesser of the two, so the penalty of a step is at least the sum of
-    // this over the bases of its target gap, and at least the sum of it over the bases
-    // of its query gap. It is not at least the two sums together.
-    ChainPenalty get_min_unanchored_penalty(bool in_query, SOffset pos) const {
-        if (chain_score_model_.h < 0 || gap_slope_ < 0 || gap_base_ < 0 || stretch_rate_ < 0)
+    // A base of the target or of the query that is in no anchor of a chain is in the
+    // gaps of one of its steps. Of the longer one of the two gaps of a step, the first
+    // bases are the ones that are gapped, and all other bases of the two are in the
+    // unanchored stretch, which has at least this per base
+    ChainPenalty get_min_stretch_rate() const { return has_min_penalties() ? stretch_rate_ : 0; }
+
+    // The bases that are gapped in a step are a run of bases of the target, or of the
+    // query if in_query. The gap has gap_base, gap_slope per base, and the entropy of
+    // the bases, which is at least the sum of what each one adds to it but for the
+    // first one and the last entropy_k ones. If no base adds more than half of
+    // gap_base makes up for at these, the gap has at least get_min_run_base() plus the
+    // sum of get_min_run_rate() over all bases of the run, so that is what a base adds
+    // at most here. If what a base adds can be negative, the entropy is left out for
+    // all bases. And if a gap can have less than gap_base and gap_slope per base give
+    // it, all of these are nothing
+    ChainPenalty get_min_run_base() const { return has_min_penalties() ? gap_base_ / 2 : 0; }
+
+    ChainPenalty get_min_run_rate(bool in_query, SOffset pos) const {
+        if (!has_min_penalties())
             return 0;
 
-        ChainPenalty gapped = gap_slope_;
-        if ((in_query ? query_drop_ : target_drop_) <= 0 && gap_base_ >= (entropy_k + 1) * stretch_rate_) {
-            const SeqIndex &idx = in_query ? query_idx_ : target_idx_;
-            const SOffset offset = in_query ? query_offset_ : target_offset_;
-            gapped += get_added_entropy(idx, offset, pos + 1) - get_added_entropy(idx, offset, pos);
-        }
+        ChainPenalty rate = gap_slope_;
+        if (has_added_entropy(in_query))
+            rate += std::min(get_base_entropy(in_query, pos), gap_base_ / (2 * (entropy_k + 1)));
 
-        return std::max<ChainPenalty>(std::min(stretch_rate_, gapped), 0);
+        return rate;
     }
 
     // The least penalty of a chain up to the anchor i is penalty, or it starts from
@@ -294,18 +291,45 @@ class ChainLookup {
     template <typename TryAnchor>
     void for_each_before(size_t i, TreeRanges &tree_ranges, const TryAnchor &try_anchor) const {
         assert(has_lookups_);
-        const Ranges &to = anchors_[i];
         const Place &place = places_[i];
+        for_each_before(anchors_[i], i, place.diag, place.diag_begin, place.diag_end, tree_ranges, try_anchor);
+    }
+
+    // The same for the anchors that were added before to, which is any anchor or
+    // position of the two sequences and need not be one of the anchors. The ones that
+    // end after it in the target are left out
+    template <typename TryAnchor>
+    void for_each_before(const Ranges &to, TreeRanges &tree_ranges, const TryAnchor &try_anchor) const {
+        assert(has_lookups_);
+        const size_t end = std::partition_point(anchors_.begin(), anchors_.end(), [&](const Ranges &anchor) {
+            return anchor.rend <= to.rend;
+        }) - anchors_.begin();
+        const SOffset diag = to.rend - to.qend;
+        const size_t diag_begin = std::partition_point(by_diag_.begin(), by_diag_.end(), [&](size_t j) {
+            return places_[j].diag < diag;
+        }) - by_diag_.begin();
+        const size_t diag_end = std::partition_point(by_diag_.begin() + diag_begin, by_diag_.end(), [&](size_t j) {
+            return places_[j].diag == diag;
+        }) - by_diag_.begin();
+        for_each_before(to, end, diag, diag_begin, diag_end, tree_ranges, try_anchor);
+    }
+
+  private:
+    // The lookup for to, among the anchors before end. Its diagonal is diag, and the
+    // anchors on that diagonal are from diag_begin to before diag_end in their order
+    template <typename TryAnchor>
+    void for_each_before(const Ranges &to, size_t end, SOffset diag, size_t diag_begin, size_t diag_end,
+                         TreeRanges &tree_ranges, const TryAnchor &try_anchor) const {
         const size_t size = anchors_.size();
 
         // The anchors that this one does not begin after in the target, and the ones
         // that it does not begin after in the query. It is trimmed for these, or there
         // is no unanchored stretch
-        const size_t first_overlap = std::partition_point(anchors_.begin(), anchors_.begin() + i,
+        const size_t first_overlap = std::partition_point(anchors_.begin(), anchors_.begin() + end,
                                                           [&](const Ranges &anchor) {
                                                               return anchor.rend < to.rbegin;
                                                           }) - anchors_.begin();
-        for (size_t j = first_overlap; j < i; ++j) {
+        for (size_t j = first_overlap; j < end; ++j) {
             if (is_added(j))
                 try_anchor(j, added_penalties_[j]);
         }
@@ -329,34 +353,33 @@ class ChainLookup {
 
         // on its diagonal: a stretch and no gap
         const ChainPenalty min_same = stretch_slope_ * to.rbegin + stretch_base_;
-        tree_same_.for_each_best(place.diag_begin, place.diag_end, tree_ranges, [&](size_t leaf, ChainPenalty value) {
+        tree_same_.for_each_best(diag_begin, diag_end, tree_ranges, [&](size_t leaf, ChainPenalty value) {
             return try_before(by_diag_[leaf], min_same - value);
         });
 
         // on a lower diagonal: the gap is in the target, and ends at the query end of
         // the anchor before plus this diagonal
-        const ChainPenalty min_low = stretch_slope_ * to.qbegin + stretch_base_ + gap_slope_ * place.diag + gap_base_;
-        tree_low_.for_each_best(qend_overlap - by_qend_.begin(), place.diag_begin, tree_ranges,
+        const ChainPenalty min_low = stretch_slope_ * to.qbegin + stretch_base_ + gap_slope_ * diag + gap_base_;
+        tree_low_.for_each_best(qend_overlap - by_qend_.begin(), diag_begin, tree_ranges,
                                 [&](size_t rank) {
             return target_drop_ - get_added_entropy(target_idx_, target_offset_,
-                                                    by_qend_[rank].first + place.diag - entropy_k);
+                                                    by_qend_[rank].first + diag - entropy_k);
         }, [&](size_t leaf, ChainPenalty value) {
             return try_before(by_diag_[leaf], min_low - value);
         });
 
         // on a higher diagonal: the gap is in the query, and ends at the target end of
         // the anchor before minus this diagonal
-        const ChainPenalty min_high = stretch_slope_ * to.rbegin + stretch_base_ - gap_slope_ * place.diag + gap_base_;
-        tree_high_.for_each_best(first_overlap, size - place.diag_end, tree_ranges,
+        const ChainPenalty min_high = stretch_slope_ * to.rbegin + stretch_base_ - gap_slope_ * diag + gap_base_;
+        tree_high_.for_each_best(first_overlap, size - diag_end, tree_ranges,
                                  [&](size_t rank) {
             return query_drop_ - get_added_entropy(query_idx_, query_offset_,
-                                                   anchors_[rank].rend - place.diag - entropy_k);
+                                                   anchors_[rank].rend - diag - entropy_k);
         }, [&](size_t leaf, ChainPenalty value) {
             return try_before(by_diag_[size - 1 - leaf], min_high - value);
         });
     }
 
-  private:
     // Where an anchor is for the lookups: its diagonal, where it is among the anchors
     // in the order of their diagonals, from where to before where the ones on its
     // diagonal are, and where it is in the order of their query ends
@@ -394,6 +417,22 @@ class ChainLookup {
         }
 
         return max_drop;
+    }
+
+    // whether an unanchored base has more than nothing: a gap has at least gap_base and
+    // gap_slope per base, and a stretch at least stretch_rate per base
+    bool has_min_penalties() const {
+        return chain_score_model_.h >= 0 && gap_slope_ >= 0 && gap_base_ >= 0 && stretch_rate_ >= 0;
+    }
+
+    // whether no base of the target, or of the query, takes away from the entropy of
+    // the bases before it, and what the base at pos adds to it then
+    bool has_added_entropy(bool in_query) const { return (in_query ? query_drop_ : target_drop_) <= 0; }
+
+    ChainPenalty get_base_entropy(bool in_query, SOffset pos) const {
+        const SeqIndex &idx = in_query ? query_idx_ : target_idx_;
+        const SOffset offset = in_query ? query_offset_ : target_offset_;
+        return get_added_entropy(idx, offset, pos + 1) - get_added_entropy(idx, offset, pos);
     }
 
     const SeqIndex &target_idx_;
