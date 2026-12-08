@@ -189,6 +189,10 @@ chain_forward_ranges(const SeqIndex &target_idx,
     // are tried
     const size_t min_parallel_steps = size_t(1) << 14;
     std::vector<Best> thread_bests(num_threads);
+
+    // each pass has its own progress bar, which shows at most 20 characters of this
+    size_t num_passes = 0;
+    auto get_pass_name = [&]() { return "Fwd chaining pass " + std::to_string(++num_passes); };
     enum class Window { NONE, BY_END, BY_START };
     auto chain_within = [&](ChainPenalty max_penalty, Window window) {
         // By their ends, the anchors are the ones that a step from can be within the
@@ -204,7 +208,7 @@ chain_forward_ranges(const SeqIndex &target_idx,
         std::fill(bests.begin(), bests.end(), Best{ inf, npos });
         bests[0].penalty = 0;
 
-        ProgressBar progress_bar(size - 1, "Chaining", std::cerr, !show_progress);
+        ProgressBar progress_bar(size - 1, get_pass_name(), std::cerr, !show_progress);
         for (size_t i = 1; i < size; ++i) {
             ++progress_bar;
             Best best{ inf, npos };
@@ -255,7 +259,7 @@ chain_forward_ranges(const SeqIndex &target_idx,
         lookup.clear();
         lookup.add(0, 0);
 
-        ProgressBar progress_bar(size - 1, "Chaining", std::cerr, !show_progress);
+        ProgressBar progress_bar(size - 1, get_pass_name(), std::cerr, !show_progress);
         for (size_t i = 1; i < size; ++i) {
             ++progress_bar;
             Best best{ inf, npos };
@@ -1856,7 +1860,7 @@ chain_inverted_ranges(const SeqIndex &target_idx,
 
     std::vector<size_t> prevs;
     std::vector<Row*> tried_rows;
-    ProgressBar progress_bar(num_fwd, "Chaining", std::cerr, !show_progress);
+    ProgressBar progress_bar(num_fwd, "Inversion chaining", std::cerr, !show_progress);
     for (size_t f = 1; f < num_fwd; ++f) {
         ++progress_bar;
         Best &best = bests[f];
