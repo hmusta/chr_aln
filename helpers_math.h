@@ -47,38 +47,6 @@ inline T odds(T p) { return p / (static_cast<T>(1) - p); }
 
 namespace detail {
 
-// σ(1) = e/(1+e) as a non-overlapping sum of doubles, each term being what is left of
-// σ(1) after the previous ones, rounded to nearest. Five terms are good to ~1e-83,
-// enough to split σ(1) into two parts in any binary format up to binary128.
-inline constexpr double sigmoid_1_terms[] = {
-    0x1.764d4f5d5a2bdp-1,   -0x1.35dae23bc734ap-56,  0x1.1a74f9932bd06p-112,
-    -0x1.052cb7da4c681p-166, 0x1.02d892eebe336p-220,
-};
-
-// σ(1) = hi + lo, where hi is σ(1) rounded to T and lo is σ(1) - hi rounded to T
-template <std::floating_point T>
-constexpr std::pair<T, T> split_sigmoid_1() {
-    static_assert(std::numeric_limits<T>::is_iec559);
-    static_assert(std::numeric_limits<T>::digits <= 113);
-    using W = std::common_type_t<T, double>;
-
-    W sum = 0;
-    for (double term : sigmoid_1_terms)
-        sum += term;
-
-    T hi = static_cast<T>(sum);
-
-    // every addition here is exact until the terms drop below the precision of lo
-    W lo = -static_cast<W>(hi);
-    for (double term : sigmoid_1_terms)
-        lo += term;
-
-    return { hi, static_cast<T>(lo) };
-}
-
-template <std::floating_point T>
-inline constexpr std::pair<T, T> sigmoid_1 = split_sigmoid_1<T>();
-
 // Smallest integer n such that the truncation error of the asymptotic series used in
 // digamma(), which is bounded by its first omitted term |B_22| / (22 x^22) ~ 281 / x^22,
 // is well below the epsilon of T for all x >= n.
@@ -99,30 +67,6 @@ constexpr T digamma_asymptotic_min() {
 }
 
 } // namespace detail
-
-template <std::floating_point T>
-inline T logit(T p) {
-    // logit(p) = log(p/(1-p)) = log1p((2p-1)/(1-p))
-    if (p >= 0.5) {
-        return std::log1p((p * 2 - 1) / (1 - p));
-    } else {
-        // logit(p) = -logit(1-p) = -log1p((1-2p)/p)
-        return -std::log1p((1 - p * 2) / p);
-    }
-}
-
-template <std::floating_point T>
-inline T logit_minus_1(T p) {
-    // logit(p) <= 0 here, so subtracting 1 doesn't cancel
-    if (p < 0.5)
-        return logit(p) - 1;
-
-    // logit(p) - 1 = log1p((p - q) / (q * (1 - p))), where q = σ(1)
-    constexpr T q_hi = detail::sigmoid_1<T>.first;
-    constexpr T q_lo = detail::sigmoid_1<T>.second;
-    T d = (p - q_hi) - q_lo; // p - σ(1) to full relative precision
-    return std::log1p(d / (q_hi * (1 - p)));
-}
 
 // Digamma function psi(x) = d/dx log(Gamma(x)).
 //

@@ -10,7 +10,7 @@
 #include "two_piece_affine_fit.hpp"
 
 std::tuple<long double, long double, long double, long double, long double>
-polylog_and_partial(long double ilogit_z, long double q, size_t l_s,
+polylog_and_partial(long double z, long double q, size_t l_s,
                     long double rel_tol = std::numeric_limits<long double>::epsilon()) {
     assert(l_s >= 1);
     assert(0.0 < q);
@@ -19,8 +19,7 @@ polylog_and_partial(long double ilogit_z, long double q, size_t l_s,
     long double lq = std::log(q);
     long double llq = 0.0;
 
-    long double zm1 = logit_minus_1(ilogit_z);
-    long double z = logit(ilogit_z);
+    long double zm1 = z - 1;
     assert(q < 1.0 || z > 1.0);
 
     long double li = 0;
@@ -85,8 +84,6 @@ ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L
     if (verbose)
         std::cout << "sub rate: " << e_s << " sub+short indel: " << e_i << " error: " << e << " L_s: " << L << std::endl;
 
-    p = e;
-
     long double r_short = (odds(e_i) - odds(e_s)) / (odds(e) - odds(e_s));
     assert(r_short >= 0.0);
     assert(r_short <= 1.0);
@@ -94,8 +91,8 @@ ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L
     long double r_long = 1.0 - r_short;
     long double l_s = L;
 
-    auto get_error = [&](long double ilgtz, long double q) {
-        auto [li, li_part, dli, dli_part, l_s_est] = polylog_and_partial(ilgtz, q, L);
+    auto get_error = [&](long double z, long double q) {
+        auto [li, li_part, dli, dli_part, l_s_est] = polylog_and_partial(z, q, L);
 
         long double r_long_est = dli_part / dli;
         assert(r_long_est >= 0.0);
@@ -107,8 +104,8 @@ ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L
         return std::make_pair(r_long_est, r_long_err);
     };
 
-    auto get_params = [L,e,me=1.0-e,num=e-e_s,l2num=std::log2(e-e_s)](long double ilgtz, long double q) {
-        auto [li, li_part, dli, dli_part, l_s_est] = polylog_and_partial(ilgtz, q, L);
+    auto get_params = [L,e,me=1.0-e,num=e-e_s,l2num=std::log2(e-e_s)](long double z, long double q) {
+        auto [li, li_part, dli, dli_part, l_s_est] = polylog_and_partial(z, q, L);
         long double li_zm = dli * q;
         long double mean = li_zm / li;
 
@@ -118,7 +115,7 @@ ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L
         long double O = l2p_i - std::log2(li);
         assert(O <= 0.0);
 
-        long double a = -logit(ilgtz);
+        long double a = -z;
         assert(a <= 0.0);
 
         long double b = std::log2(q);
@@ -127,39 +124,21 @@ ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L
         return std::make_tuple(O, a, b, l2p_i, mean);
     };
 
-    auto get_q = [&](double z) { return std::exp2(-z / l_s); };
+    auto get_z = [&](long double q) { return -l_s * std::log2(q); };
 
-    long double ilgtz = 0.75;
-    long double err = std::numeric_limits<double>::max();
     constexpr long double etol = std::numeric_limits<long double>::epsilon();
-    long double _ = 0;
-    long double __ = 0;
 
-    std::tie(ilgtz, err, _, __) = brent_minimize(
-        [&](double ilgtz) { return get_error(ilgtz, get_q(logit(ilgtz))).second; },
-        0.5L, 1.0L, etol
+    auto [q, err, _, __] = brent_minimize(
+        [&](long double q) { return get_error(get_z(q), q).second; },
+        0.0L, 1.0L, etol
     );
 
-    long double q = get_q(logit(ilgtz));
+    long double z = get_z(q);
 
     auto print_fit = [&](bool init = false) {
-        // assert(ilgtz_a >= 0.5);
-        // assert(ilgtz_b <= 1.0);
-        assert(ilgtz > 0.5);
-        assert(ilgtz < 1.0);
-        // assert(ilgtz >= ilgtz_a);
-        // assert(ilgtz <= ilgtz_b);
-
-        long double z = logit(ilgtz);
-        assert(z > 0.0);
-
-        long double q = get_q(z);
-        // assert(q_a >= 0.0);
-        // assert(q_b <= 1.0);
         assert(q > 0.0);
         assert(q < 1.0);
-        // assert(q >= q_a);
-        // assert(q <= q_b);
+        assert(z > 0.0);
 
         std::cerr << (!init ? "Fit: " : "Init: ") << "z: " << z << " ";
         std::cerr << "log2q: " << std::log2(q) << " ";
@@ -185,13 +164,14 @@ ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L
 
     long double mean;
     long double l2p_i;
-    std::tie(O, a, b, l2p_i, mean) = get_params(ilgtz, q);
+    std::tie(O, a, b, l2p_i, mean) = get_params(z, q);
     long double lp_i = l2p_i * M_LN2;
 
     long double lp_i_c = log1mexp(lp_i);
     long double l2p_i_c = lp_i_c / M_LN2;
     long double l2s_m1 = std::log2(static_cast<long double>(alph_size - 1));
 
+    p = e;
     M = l2p_i_c + std::log1p(-e_s) / M_LN2;
     X = std::log2(e_s) - l2s_m1 + l2p_i_c;
 
