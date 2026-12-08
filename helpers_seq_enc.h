@@ -170,72 +170,25 @@ static std::vector<std::vector<long double>> l2probs_kmer = []() {
     return l2probs;
 }();
 
-// static std::vector<long double> entropies_kmers = []() {
-//     assert(std::exp2(std::log2(0.0L)) == 0.0L);
-
-//     std::vector<long double> entropies;
-//     entropies.reserve(l2probs_kmer.size());
-
-//     for (const auto &l2probs : l2probs_kmer) {
-//         long double entropy = 0.0L;
-//         for (long double l2prob : l2probs) {
-//             long double prob = std::exp2(l2prob);
-//             if (prob > 0.0)
-//                 entropy -= prob * l2prob;
-//         }
-//         entropies.emplace_back(entropy);
-//     }
-
-//     return entropies;
-// }();
-
-// static const long double x_approx = entropies_kmers[entropy_k + 1] - entropies_kmers[entropy_k];
-
-// inline long double seq_entropy(long double len) {
-//     return x_approx * len;
-// }
-
-// inline std::vector<size_t> get_kmer_spectrum(std::string_view str, size_t k) {
-//     std::vector<size_t> kmer_spectrum(l2probs_kmer[k].size(), 0);
-//     call_kmers(str, k, [&](kmer_t kmer) { ++kmer_spectrum[kmer]; });
-//     return kmer_spectrum;
-// }
-
 inline void call_kmer_l2probs(std::string_view str,
                               size_t k,
                               const std::function<void(kmer_t, long double)> &callback) {
     assert(k < l2probs_kmer.size());
-    call_kmers(str, k, [&](kmer_t kmer) {
-        assert(kmer < l2probs_kmer[k].size());
-        callback(kmer, l2probs_kmer[k][kmer]);
-    });
+
+    kmer_t kmer = 0;
+    kmer_t kmer_mask = 0;
+
+    assert(kmer < l2probs_kmer[0].size());
+    assert(l2probs_kmer[0][kmer] == 0.0L);
+
+    for (size_t i = 0; i < str.size(); ++i) {
+        size_t cur_k = std::min(i + 1, k);
+        if (cur_k < k)
+            kmer_mask = ((kmer_mask + 1) << bits_per_char) - 1;
+
+        kmer = shift_kmer(kmer, kmer_mask, str[i]);
+
+        assert(kmer < l2probs_kmer[cur_k].size());
+        callback(kmer, l2probs_kmer[cur_k][kmer]);
+    }
 }
-
-// inline long double seq_l2prob(std::string_view seq) {
-//     long double l2prob = 0.0L;
-//     if (seq.size() < entropy_k + 1) {
-//         l2prob = l2probs_kmer[seq.size()][init_kmer(seq)];
-//     } else {
-//         auto entropy_kp1_spectrum = get_kmer_spectrum(seq, entropy_k + 1);
-//         auto entropy_k_spectrum = get_kmer_spectrum(seq.substr(1, seq.size() - 2), entropy_k);
-//         long double l2prob_kp1 = 0.0L;
-//         for (kmer_t kmer = 0; kmer < entropy_kp1_spectrum.size(); ++kmer) {
-//             if (entropy_kp1_spectrum[kmer])
-//                 l2prob_kp1 += l2probs_kmer[entropy_k + 1][kmer] * entropy_kp1_spectrum[kmer];
-//         }
-//         assert(l2prob_kp1 <= 0.0L);
-
-//         long double l2prob_k = 0.0L;
-//         for (kmer_t kmer = 0; kmer < entropy_k_spectrum.size(); ++kmer) {
-//             if (entropy_k_spectrum[kmer])
-//                 l2prob_k += l2probs_kmer[entropy_k][kmer] * entropy_k_spectrum[kmer];
-//         }
-//         assert(l2prob_k <= 0.0L);
-
-//         l2prob = l2prob_kp1 - l2prob_k;
-//     }
-
-//     assert(l2prob <= 0.0L);
-
-//     return l2prob;
-// }
