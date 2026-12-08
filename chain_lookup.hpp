@@ -40,22 +40,22 @@ struct ChainStep {
 // chain through them can have, so that once that is more than the best one so far, the
 // rest can be left out. A step has at least a penalty per base of the unanchored
 // stretch, plus one per base that the diagonals of the two anchors are apart, plus the
-// entropy of the bases in the gap. The stretch is as long as the gap in the query if the
-// anchor before is on a lower diagonal, and as long as the one in the target if it is on
-// a higher one. So in both cases, the first two are something for the anchor before plus
-// something for the anchor after, and the anchors are kept in trees with their part of
-// it, in the order of their diagonals.
+// entropy of the bases in the gap if they are bases of the target. The stretch is as
+// long as the gap in the query if the anchor before is on a lower diagonal, and as long
+// as the one in the target if it is on a higher one. So in both cases, the first two are
+// something for the anchor before plus something for the anchor after, and the anchors
+// are kept in trees with their part of it, in the order of their diagonals.
 //
-// The gap begins where the anchor before ends, in the target if that anchor is on a
-// lower diagonal, and it is as long as the diagonals are apart. So it ends at where that
-// anchor ends in the query plus the diagonal of the anchor after. Its entropy is at
+// If the anchor before is on a lower diagonal, the gap is in the target. It begins where
+// that anchor ends, and it is as long as the diagonals are apart. So it ends at where
+// that anchor ends in the query plus the diagonal of the anchor after. Its entropy is at
 // least the sum of what each base adds given the bases before it, from its begin to its
 // end. A base can take away from that sum, but from one position to a later one, it does
 // not get less by more than what get_max_drop() finds. So the anchors on lower diagonals
 // are looked up in the order of their query ends too: a block of them has at least the
 // entropy up to where the gap of its first one would end, less that drop. See
-// MaxTree2D. For the anchors on higher diagonals, it is the same with the query and
-// their target ends.
+// MaxTree2D. A gap in the query has nothing for its bases, so the anchors on higher
+// diagonals are looked up by the first two alone.
 //
 // The anchors that overlap an anchor, or that it begins right after, are not looked up
 // like this: they are the anchors right before it in the order of their target ends and
@@ -84,7 +84,6 @@ class ChainLookup {
             chain_score_model_(chain_score_model), anchors_(anchors),
             has_lookups_(chain_score_model.h >= 0 && anchors.size() < MaxTree2D<ChainPenalty>::none),
             target_offset_(target.data() - target_idx.seq.data()),
-            query_offset_(query.data() - query_idx.seq.data()),
             tree_same_(0), tree_low_(std::vector<uint32_t>()), tree_high_(std::vector<uint32_t>()) {
         assert(std::is_sorted(anchors.begin(), anchors.end()));
         assert(target.empty() || get_stretch_penalty(1) == chain_score_model.get_mismatch_penalty(target_idx, target.substr(0, 1)));
@@ -92,8 +91,9 @@ class ChainLookup {
         // A stretch of len bases has a mismatch penalty of at least stretch_base +
         // stretch_slope * len, and of at least stretch_rate * len, and a gap of
         // gap_edits bases a penalty of at least gap_base + gap_slope * gap_edits, which
-        // leaves out the entropy of its bases and the logarithm of its length. Past the
-        // end of the table of estimates, the mismatch penalty only grows by the slope
+        // leaves out the logarithm of its length, and the entropy of its bases if it is
+        // in the target. Past the end of the table of estimates, the mismatch penalty
+        // only grows by the slope
         stretch_slope_ = 2 * (chain_score_model.m - chain_score_model.x) * chain_score_model.c2;
         stretch_base_ = std::numeric_limits<ChainPenalty>::infinity();
         stretch_rate_ = stretch_slope_;
@@ -105,7 +105,6 @@ class ChainLookup {
         gap_slope_ = chain_score_model.m + 2 * chain_score_model.c1;
         gap_base_ = 2 * chain_score_model.open;
         target_drop_ = get_max_drop(target_idx, target_offset_, target.size());
-        query_drop_ = get_max_drop(query_idx, query_offset_, query.size());
         if (!has_lookups_)
             return;
 
@@ -224,14 +223,14 @@ class ChainLookup {
     ChainPenalty get_min_stretch_rate() const { return has_min_penalties() ? stretch_rate_ : 0; }
 
     // The bases that are gapped in a step are a run of bases of the target, or of the
-    // query if in_query. The gap has gap_base, gap_slope per base, and the entropy of
-    // the bases, which is at least the sum of what each one adds to it but for the
-    // first one and the last entropy_k ones. If no base adds more than half of
-    // gap_base makes up for at these, the gap has at least get_min_run_base() plus the
-    // sum of get_min_run_rate() over all bases of the run, so that is what a base adds
-    // at most here. If what a base adds can be negative, the entropy is left out for
-    // all bases. And if a gap can have less than gap_base and gap_slope per base give
-    // it, all of these are nothing
+    // query if in_query. The gap has gap_base and gap_slope per base, and for a run of
+    // the target, the entropy of the bases, which is at least the sum of what each one
+    // adds to it but for the first one and the last entropy_k ones. If no base adds
+    // more than half of gap_base makes up for at these, the gap has at least
+    // get_min_run_base() plus the sum of get_min_run_rate() over all bases of the run,
+    // so that is what a base adds at most here. If what a base adds can be negative,
+    // the entropy is left out for all bases. And if a gap can have less than gap_base
+    // and gap_slope per base give it, all of these are nothing
     ChainPenalty get_min_run_base() const { return has_min_penalties() ? gap_base_ / 2 : 0; }
 
     ChainPenalty get_min_run_rate(bool in_query, SOffset pos) const {
@@ -239,8 +238,8 @@ class ChainLookup {
             return 0;
 
         ChainPenalty rate = gap_slope_;
-        if (has_added_entropy(in_query))
-            rate += std::min(get_base_entropy(in_query, pos), gap_base_ / (2 * (entropy_k + 1)));
+        if (!in_query && has_added_entropy())
+            rate += std::min(get_base_entropy(pos), gap_base_ / (2 * (entropy_k + 1)));
 
         return rate;
     }
@@ -258,8 +257,7 @@ class ChainLookup {
                       -(penalty - stretch_slope_ * anchor.qend - gap_slope_ * place.diag
                          - get_added_entropy(target_idx_, target_offset_, anchor.rend + 1)));
         tree_high_.set(i, anchors_.size() - 1 - place.leaf,
-                       -(penalty - stretch_slope_ * anchor.rend + gap_slope_ * place.diag
-                          - get_added_entropy(query_idx_, query_offset_, anchor.qend + 1)));
+                       -(penalty - stretch_slope_ * anchor.rend + gap_slope_ * place.diag));
         added_penalties_[i] = penalty;
         added_.emplace_back(i);
     }
@@ -368,14 +366,10 @@ class ChainLookup {
             return try_before(by_diag_[leaf], min_low - value);
         });
 
-        // on a higher diagonal: the gap is in the query, and ends at the target end of
-        // the anchor before minus this diagonal
+        // on a higher diagonal: the gap is in the query
         const ChainPenalty min_high = stretch_slope_ * to.rbegin + stretch_base_ - gap_slope_ * diag + gap_base_;
         tree_high_.for_each_best(first_overlap, size - diag_end, tree_ranges,
-                                 [&](size_t rank) {
-            return query_drop_ - get_added_entropy(query_idx_, query_offset_,
-                                                   anchors_[rank].rend - diag - entropy_k);
-        }, [&](size_t leaf, ChainPenalty value) {
+                                 [&](size_t leaf, ChainPenalty value) {
             return try_before(by_diag_[size - 1 - leaf], min_high - value);
         });
     }
@@ -425,14 +419,13 @@ class ChainLookup {
         return chain_score_model_.h >= 0 && gap_slope_ >= 0 && gap_base_ >= 0 && stretch_rate_ >= 0;
     }
 
-    // whether no base of the target, or of the query, takes away from the entropy of
-    // the bases before it, and what the base at pos adds to it then
-    bool has_added_entropy(bool in_query) const { return (in_query ? query_drop_ : target_drop_) <= 0; }
+    // whether no base of the target takes away from the entropy of the bases before
+    // it, and what the base at pos adds to it then
+    bool has_added_entropy() const { return target_drop_ <= 0; }
 
-    ChainPenalty get_base_entropy(bool in_query, SOffset pos) const {
-        const SeqIndex &idx = in_query ? query_idx_ : target_idx_;
-        const SOffset offset = in_query ? query_offset_ : target_offset_;
-        return get_added_entropy(idx, offset, pos + 1) - get_added_entropy(idx, offset, pos);
+    ChainPenalty get_base_entropy(SOffset pos) const {
+        return get_added_entropy(target_idx_, target_offset_, pos + 1)
+                - get_added_entropy(target_idx_, target_offset_, pos);
     }
 
     const SeqIndex &target_idx_;
@@ -443,12 +436,10 @@ class ChainLookup {
     const std::vector<Ranges> &anchors_;
     bool has_lookups_;
 
-    // where the two sequences begin in the indexed ones, and the most that the sum of
-    // what their bases add to the entropy drops
+    // where the target begins in the indexed one, and the most that the sum of what its
+    // bases add to the entropy drops
     SOffset target_offset_;
-    SOffset query_offset_;
     ChainPenalty target_drop_ = 0;
-    ChainPenalty query_drop_ = 0;
 
     ChainPenalty stretch_slope_ = 0;
     ChainPenalty stretch_base_ = 0;

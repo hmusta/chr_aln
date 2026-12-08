@@ -319,20 +319,14 @@ ChainPenalty ChainScoreModel::get_gap_penalty(const SeqIndex &target_idx,
     Offset gap_edits = std::abs(dist - qdist);
 
     ChainPenalty gp = m * gap_edits - get_gap_score(gap_edits) * 2;
+    assert(gap_edits == 0 || gp > 0);
 
-    if (gap_edits > 0) {
-        assert(gp > 0);
-
+    if (dist > qdist) {
         // TODO: for now, we assume that the beginning is a single indel
-        if (dist > qdist) {
-            std::string_view target_indel(target_w.data(), dist - qdist);
-            gp += target_idx.get_entropy(target_indel);
-        } else {
-            std::string_view query_indel(query_w.data(), qdist - dist);
-            gp += query_idx.get_entropy(query_indel);
-        }
-
+        std::string_view target_indel(target_w.data(), dist - qdist);
+        gp += target_idx.get_entropy(target_indel);
         assert(gp > 0);
+        std::ignore = query_idx;
     }
 
     return gp;

@@ -1022,11 +1022,11 @@ TEST(ChainingTest, BestChainOfTheChainXCounterexample) {
     EXPECT_EQ(best, c.chain_forward(ForwardChaining::CHAINX, 224));
 }
 
-// Two forward seeds with 160 bases of the query between them that are all the same
-// base. A gap of such bases has much less than a gap of as many other bases, and less
-// than a stretch of that many, so what is taken as the least that the two seeds can
-// have between them must not be more than that. If it is, a chain through both seems
-// to have more than the best chain without inversions, and they are left out.
+// Two forward seeds with 160 bases of the query between them. A gap in the query has
+// nothing for its bases, whichever they are, so it has much less than a stretch of that
+// many, and what is taken as the least that the two seeds can have between them must
+// not be more than that. If it is, a chain through both seems to have more than the
+// best chain without inversions, and they are left out.
 TEST(ChainingTest, GapOfOneRepeatedBaseInQueryIsNotRuledOut) {
     ChainCase c;
     c.target = fixed_seq(1, 80);
@@ -1039,7 +1039,9 @@ TEST(ChainingTest, GapOfOneRepeatedBaseInQueryIsNotRuledOut) {
     EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain());
 }
 
-// the same with the bases in the target
+// The same with 160 bases of the target that are all the same base. A gap in the target
+// has the entropy of its bases, which is next to nothing for these, so it has much less
+// than a gap of as many other bases, and less than a stretch of that many.
 TEST(ChainingTest, GapOfOneRepeatedBaseInTargetIsNotRuledOut) {
     ChainCase c;
     c.target = fixed_seq(1, 40) + std::string(160, 'A') + fixed_seq(2, 40);

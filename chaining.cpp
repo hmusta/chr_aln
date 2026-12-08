@@ -801,6 +801,15 @@ chain_inverted_ranges(const SeqIndex &target_idx,
         });
     };
 
+    // What the unanchored bases of one sequence between two positions have at least if
+    // num_gapped of them or more are gapped, in runs between the two: these have
+    // run_rate per base less what runs rises by between the two, which is runs, and the
+    // others have what a base of a stretch has at least, where unanchored is what all
+    // of them have at least without this
+    auto get_min_gapped = [&](SOffset num_gapped, ChainPenalty runs, ChainPenalty unanchored) {
+        return run_rate * num_gapped - runs + std::max<ChainPenalty>(unanchored - stretch_rate * num_gapped, 0);
+    };
+
     // What a step from the forward anchor a to the forward anchor b has at least, and
     // what an inversion between the two has at least on top of opening it: the
     // unanchored bases of the target between them, and those of the query, which for
@@ -825,17 +834,14 @@ chain_inverted_ranges(const SeqIndex &target_idx,
         const ChainPenalty q_uncovered = get_min_between(from.q_end.uncovered, to.q_begin.uncovered);
         MinStep min_step{ std::max(t_all, q_all), std::max(t_uncovered, q_uncovered) };
         if (diff) {
-            const ChainPenalty gapped = run_rate * std::abs(diff);
-            const ChainPenalty stretch = stretch_rate * std::abs(diff);
             const ChainPenalty runs = diff > 0 ? to.q_end.runs - from.q_end.runs : to.t_end.runs - from.t_end.runs;
             const ChainPenalty runs_between = diff > 0 ? get_min_between(from.q_end.runs, to.q_begin.runs)
                                                        : get_min_between(from.t_end.runs, to.t_begin.runs);
             min_step.forward = std::max(min_step.forward,
-                                        gapped - runs + std::max<ChainPenalty>((diff > 0 ? q_all : t_all) - stretch, 0));
-            min_step.inverted
-                = std::max(min_step.inverted,
-                           gapped - runs_between
-                                + std::max<ChainPenalty>((diff > 0 ? q_uncovered : t_uncovered) - stretch, 0));
+                                        get_min_gapped(std::abs(diff), runs, diff > 0 ? q_all : t_all));
+            min_step.inverted = std::max(min_step.inverted,
+                                         get_min_gapped(std::abs(diff), runs_between,
+                                                        diff > 0 ? q_uncovered : t_uncovered));
         }
 
         return min_step;
@@ -991,8 +997,9 @@ chain_inverted_ranges(const SeqIndex &target_idx,
     // gap before can have with that gap, by the target. The least that a chain through
     // the row can have by the query, without the bases before the forward anchor
     // after, and the same by each sequence with the bases that are gapped, see
-    // get_shifts(). The penalty up to which it was built, the inverted anchor up to
-    // before which it was built, and its anchors, in their order
+    // get_shifts(). The penalty up to which it was built, and what that penalty less
+    // get_row_shift() was at most, the inverted anchor up to before which it was built,
+    // and its anchors, in their order
     struct Row {
         uint32_t first = 0;
         SOffset trim = 0;
@@ -1002,6 +1009,7 @@ chain_inverted_ranges(const SeqIndex &target_idx,
         ChainPenalty min_by_target_shift = 0;
         ChainPenalty min_by_query_shift = 0;
         ChainPenalty max_penalty = 0;
+        ChainPenalty max_shifted = 0;
         size_t end = 0;
         std::vector<RowAnchor> anchors;
     };
@@ -1193,13 +1201,42 @@ chain_inverted_ranges(const SeqIndex &target_idx,
     // has a penalty of max_penalty at most. No chain through an anchor with more has
     // less, since no step has a negative penalty, so the others have the least penalty
     // that there is
-    auto start_row = [&](Row &row, ChainPenalty max_penalty) {
+    auto start_row = [&](Row &row, ChainPenalty max_penalty, ChainPenalty max_shifted) {
         row.max_penalty = max_penalty;
+        row.max_shifted = max_shifted;
         row.anchors.clear();
         row.anchors.emplace_back(row.first, none, chain_score_model.get_inv_penalty(inv[row.first].size(), true),
                                  -1, npos);
         row.end = row.first + 1;
     };
+
+    // A chain from the first anchor of a row up to the inverted anchor x has at least
+    // this on top of opening the inversion. The target bases between where the two
+    // anchors end that no inverted anchor has are unanchored. And from one to the
+    // other, the target advances by some bases more than the query goes back, so at
+    // least that many of its bases are gapped, which have run_rate and not
+    // stretch_rate, less what runs says. If the query goes back by more, that many are
+    // taken off: an inversion between two forward anchors has at least as many bases
+    // of the target gapped as the target has more bases between the two than the
+    // query, so the gaps after x have that many more of them then.
+    //
+    // No step takes the penalty of a chain less this down, so if that is too much up
+    // to an anchor, it is too much for all chains through that anchor, and a row is
+    // only built for the anchors for which it is not, see extend_row()
+    auto get_row_shift = [&](const Row &row, size_t x) -> ChainPenalty {
+        const Ranges &first = inv[row.first];
+        const Ranges &r = inv[x];
+        const Bound &from = inv_bounds[row.first].t_end;
+        const Bound &to = inv_bounds[x].t_end;
+        return (to.uncovered - from.uncovered) - (to.runs - from.runs)
+                + (run_rate - stretch_rate) * ((r.rend + r.qbegin) - (first.rend + first.qbegin));
+    };
+
+    // The last anchor of an inversion can be trimmed by the forward anchors around it,
+    // and of the bases that are gapped after it, as many as are trimmed off it can be
+    // inside it, where what is left for the gaps after it does not count them. This is
+    // more than they can add to it
+    const ChainPenalty max_trim_shift = 2 * run_rate * max_inv_len;
 
     // the inverted anchor x at the end of a row, if a chain from the first anchor up
     // to it has a penalty that the row is for. The anchors before it are in the row
@@ -1233,17 +1270,21 @@ chain_inverted_ranges(const SeqIndex &target_idx,
             }
         }
 
-        if (penalty <= row.max_penalty)
+        if (penalty <= row.max_penalty && penalty - get_row_shift(row, x) - slack <= row.max_shifted)
             row.anchors.emplace_back(x, last, penalty, -1, npos);
     };
 
     // Builds a row up to before the inverted anchor end, for a penalty of max_penalty
-    // at least. If it was built for less, it is built again, for twice that or more
-    auto extend_row = [&](Row &row, size_t end, ChainPenalty max_penalty) {
+    // at least, and for max_shifted at least of that less get_row_shift(). If it was
+    // built for less of one of them, it is built again, for twice that or more
+    auto extend_row = [&](Row &row, size_t end, ChainPenalty max_penalty, ChainPenalty max_shifted) {
         if (row.anchors.empty()) {
-            start_row(row, max_penalty);
-        } else if (max_penalty > row.max_penalty) {
-            start_row(row, std::max(max_penalty, 2 * row.max_penalty));
+            start_row(row, max_penalty, max_shifted);
+        } else if (max_penalty > row.max_penalty || max_shifted > row.max_shifted) {
+            auto get_more = [](ChainPenalty needed, ChainPenalty built) {
+                return needed > built ? std::max(needed, 2 * built) : built;
+            };
+            start_row(row, get_more(max_penalty, row.max_penalty), get_more(max_shifted, row.max_shifted));
         }
 
         for (size_t x = row.end; x < end; ++x) {
@@ -1349,12 +1390,20 @@ chain_inverted_ranges(const SeqIndex &target_idx,
         // whichever anchor is the last one
         const SOffset t_in = first.rbegin + row.trim;
         const SOffset q_out = first.qend - row.trim;
+        const SOffset q_after = next.qbegin - q_out;
         const ChainPenalty min_after_in_query = get_min_between(inv_bounds[row.first].q_end.all,
                                                                 next_bounds.q_begin.all);
         if (row.min_before + min_after_in_query - slack >= get_limit())
             return;
 
-        extend_row(row, inv_before[f], get_limit() - row.min_before - min_after_in_query + slack);
+        // By the target with the bases that are gapped, see get_shifts(), an inversion
+        // of the row has at least min_by_target_shift, which has the penalty of
+        // opening for its chain. A chain up to an anchor has its penalty less
+        // get_row_shift() in place of that
+        const ChainPenalty open_penalty = chain_score_model.get_inv_penalty(first.size(), true);
+        extend_row(row, inv_before[f], get_limit() - row.min_before - min_after_in_query + slack,
+                   get_limit() - (row.min_by_target_shift - open_penalty) - next_bounds.t_begin.uncovered
+                        - get_shifts(f, false).target + max_trim_shift + slack);
         for (uint32_t k = 0; k < row.anchors.size() && row.anchors[k].x < inv_before[f]; ++k) {
             RowAnchor &anchor = row.anchors[k];
             const Ranges &last = inv[anchor.x];
@@ -1363,9 +1412,21 @@ chain_inverted_ranges(const SeqIndex &target_idx,
             if (next.size() && (last.rbegin >= next.rbegin || last.rend >= next.rend))
                 continue;
 
-            if (row.min_before + anchor.penalty
-                    + std::max(get_min_between(inv_bounds[anchor.x].t_end.all, next_bounds.t_begin.all),
-                               min_after_in_query) - slack >= get_limit())
+            // If the gap after has more bases of the target than of the query, that
+            // many of them are gapped, and they are after where the last anchor ends,
+            // also if it is trimmed
+            const AnchorBounds &last_bounds = inv_bounds[anchor.x];
+            const ChainPenalty min_after_in_target = get_min_between(last_bounds.t_end.all, next_bounds.t_begin.all);
+            const SOffset t_after = next.rbegin - last.rend;
+            ChainPenalty min_after = std::max(min_after_in_target, min_after_in_query);
+            if (t_after > q_after) {
+                min_after = std::max(min_after,
+                                     get_min_gapped(t_after - q_after,
+                                                    get_min_between(last_bounds.t_end.runs, next_bounds.t_begin.runs),
+                                                    min_after_in_target));
+            }
+
+            if (row.min_before + anchor.penalty + min_after - slack >= get_limit())
                 continue;
 
             // The inversion that ends with this anchor with end_trim bases trimmed off
@@ -1529,7 +1590,11 @@ chain_inverted_ranges(const SeqIndex &target_idx,
     // have at an inverted anchor with the query inverted in them, by the target and by
     // the query: the gap before it as the first anchor, the gap after it as the last
     // one, and what is after it as the first one, which has the target from where it
-    // ends to f, and the query from f_prev to where it begins
+    // ends to f, and the query from f_prev to where it begins. The gaps after it have
+    // as many bases of the target that are not in a stretch as of the query, less how
+    // many more the target has there. So if it has more, at least that many of its
+    // bases are gapped, and they are after where the anchor ends, also if it is the
+    // last one and trimmed. The same holds for the query
     auto get_min_pair_start = [&](size_t f_prev, size_t f, uint32_t x) {
         return std::max(get_min_between(fwd_bounds[f_prev].t_end.all, inv_bounds[x].t_begin.all),
                         get_min_between(inv_bounds[x].q_end.all, fwd_bounds[f].q_begin.all));
@@ -1541,8 +1606,40 @@ chain_inverted_ranges(const SeqIndex &target_idx,
     };
 
     auto get_min_pair_rest = [&](size_t f_prev, size_t f, uint32_t x) {
-        return std::max(get_min_between(inv_bounds[x].t_end.uncovered, fwd_bounds[f].t_begin.uncovered),
-                        get_min_between(fwd_bounds[f_prev].q_end.uncovered, inv_bounds[x].q_begin.uncovered));
+        const AnchorBounds &prev_bounds = fwd_bounds[f_prev];
+        const AnchorBounds &next_bounds = fwd_bounds[f];
+        const AnchorBounds &bounds = inv_bounds[x];
+        const ChainPenalty t_uncovered = get_min_between(bounds.t_end.uncovered, next_bounds.t_begin.uncovered);
+        const ChainPenalty q_uncovered = get_min_between(prev_bounds.q_end.uncovered, bounds.q_begin.uncovered);
+        const SOffset t_left = fwd[f].rbegin - inv[x].rend;
+        const SOffset q_left = inv[x].qbegin - fwd[f_prev].qend;
+        ChainPenalty min_rest = std::max(t_uncovered, q_uncovered);
+        if (t_left > std::max<SOffset>(q_left, 0)) {
+            min_rest = std::max(min_rest,
+                                get_min_gapped(t_left - std::max<SOffset>(q_left, 0),
+                                               get_min_between(bounds.t_end.runs, next_bounds.t_begin.runs),
+                                               t_uncovered));
+        } else if (q_left > std::max<SOffset>(t_left, 0)) {
+            min_rest = std::max(min_rest,
+                                get_min_gapped(q_left - std::max<SOffset>(t_left, 0),
+                                               get_min_between(prev_bounds.q_end.runs, bounds.q_begin.runs),
+                                               q_uncovered));
+        }
+
+        return min_rest;
+    };
+
+    // What an inversion between them from the inverted anchor x as its first anchor,
+    // which is not trimmed, has at least after a chain from it, on top of the penalty
+    // of that chain less get_row_shift(): the target bases from where x ends to f that
+    // no inverted anchor has, and the bases that are gapped, of which there are as many
+    // more as the target has more bases from where x begins to f than the query has
+    // from f_prev to where x ends
+    auto get_min_pair_shift = [&](size_t f_prev, size_t f, uint32_t x) -> ChainPenalty {
+        const Bound &from = inv_bounds[x].t_end;
+        const Bound &to = fwd_bounds[f].t_begin;
+        return (to.uncovered - from.uncovered) - (to.runs - from.runs)
+                + (run_rate - stretch_rate) * ((fwd[f].rbegin - inv[x].rbegin) - (inv[x].qend - fwd[f_prev].qend));
     };
 
     // The inversions between two forward anchors with the query inverted in the gaps.
@@ -1627,7 +1724,7 @@ chain_inverted_ranges(const SeqIndex &target_idx,
             if (start.trims.start) {
                 thread.pair_row.first = start.x;
                 thread.pair_row.trim = start.trims.start;
-                start_row(thread.pair_row, get_limit() - start_penalty);
+                start_row(thread.pair_row, get_limit() - start_penalty, inf);
                 for (uint32_t x : pair.between) {
                     if (x > start.x)
                         add_to_row(thread.pair_row, x);
@@ -1668,8 +1765,13 @@ chain_inverted_ranges(const SeqIndex &target_idx,
     // are built for what the pairs can need them for at most, which is known before
     // any of the pairs is tried. If the pairs are not for all threads, that is one
     // pair at a time, so that each pair has the limit that the ones before it leave
+    struct RowBudget {
+        ChainPenalty penalty;
+        ChainPenalty shifted;
+    };
+
     std::vector<Pair> pairs;
-    std::vector<ChainPenalty> row_budgets(num_inv, -inf);
+    std::vector<RowBudget> row_budgets(num_inv, RowBudget{ -inf, -inf });
     std::vector<uint32_t> pair_rows;
     const size_t max_pairs = 256;
     auto try_pairs = [&](const std::vector<size_t> &f_prevs, size_t f, Best &best, ChainPenalty max_penalty) {
@@ -1691,17 +1793,22 @@ chain_inverted_ranges(const SeqIndex &target_idx,
                     if (start.start_penalty == inf || start.trims.start)
                         continue;
 
-                    if (row_budgets[start.x] == -inf)
+                    RowBudget &budget = row_budgets[start.x];
+                    if (budget.penalty == -inf)
                         pair_rows.emplace_back(start.x);
 
-                    row_budgets[start.x] = std::max(row_budgets[start.x], limit - bests[pairs[i].f_prev].penalty
-                                                                            - start.start_penalty);
+                    const ChainPenalty max_row_penalty = limit - bests[pairs[i].f_prev].penalty
+                                                            - start.start_penalty;
+                    budget.penalty = std::max(budget.penalty, max_row_penalty);
+                    budget.shifted = std::max(budget.shifted,
+                                              max_row_penalty - get_min_pair_shift(pairs[i].f_prev, f, start.x));
                 }
             }
 
             run_all(pair_rows.size(), min_parallel_rows, [&](size_t i, Thread&) {
-                extend_row(rows[pair_rows[i]], inv_before[f], row_budgets[pair_rows[i]]);
-                row_budgets[pair_rows[i]] = -inf;
+                RowBudget &budget = row_budgets[pair_rows[i]];
+                extend_row(rows[pair_rows[i]], inv_before[f], budget.penalty, budget.shifted + max_trim_shift + slack);
+                budget = RowBudget{ -inf, -inf };
             });
 
             try_all(num, min_parallel_pairs, best, [&](size_t i, Thread &thread) {
@@ -1849,6 +1956,7 @@ chain_inverted_ranges(const SeqIndex &target_idx,
                                                                             inv[x].rbegin + next_row.trim,
                                                                             inv_bounds[x].t_begin.all,
                                                                             next.qbegin), 0);
+                next_row.min_by_target_shift = -inf;
                 next_row.anchors.clear();
 
                 // the target bases from where the first anchor ends to where this
