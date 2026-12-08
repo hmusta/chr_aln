@@ -1860,7 +1860,7 @@ chain_inverted_ranges(const SeqIndex &target_idx,
 
     std::vector<size_t> prevs;
     std::vector<Row*> tried_rows;
-    ProgressBar progress_bar(num_fwd, "Inversion chaining", std::cerr, !show_progress);
+    ProgressBar progress_bar(num_fwd - 1, "Inversion chaining", std::cerr, !show_progress);
     for (size_t f = 1; f < num_fwd; ++f) {
         ++progress_bar;
         Best &best = bests[f];
