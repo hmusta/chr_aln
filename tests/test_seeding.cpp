@@ -38,7 +38,7 @@ TEST(SeedTest, CallMAMsWithN) {
 }
 
 TEST(SeedTest, Complexity) {
-    std::string complex = "GCTAGCTAGTAGCGATCTTGTATATATAAAGCTAGTGAC";
+    std::string complex = "GCTAGTCGTAGCATCGTACGGCGATCGTACTACGAGTCG";
     std::string med =     "ATATATATATATATATATATATATATATATATATATATA";
     std::string low =     "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 

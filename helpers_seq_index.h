@@ -9,43 +9,30 @@ struct SeqIndex {
         if (verbose)
             std::cerr << "Indexing sequence of length " << seq.size() << std::endl;
 
-        prefix_l2probs_kp1.reserve(seq.size() + 1);
-        prefix_l2probs_k.reserve(seq.size() + 1);
+        prefix_l2kernels.reserve(seq.size() + 1);
+        prefix_l2kernels.emplace_back(0.0L);
 
-        prefix_l2probs_kp1.emplace_back(0.0L);
-        prefix_l2probs_k.emplace_back(0.0L);
-
-        call_kmer_l2probs(seq, entropy_k + 1, [&](kmer_t, long double l2prob) {
-            l2prob += prefix_l2probs_kp1.back();
-            assert(!std::isnan(l2prob));
-            assert(!std::isnan(-l2prob));
-            assert(std::isfinite(l2prob));
-            prefix_l2probs_kp1.emplace_back(l2prob);
-        });
-
-        call_kmer_l2probs(seq, entropy_k, [&](kmer_t, long double l2prob) {
-            l2prob += prefix_l2probs_k.back();
-            assert(!std::isnan(l2prob));
-            assert(!std::isnan(-l2prob));
-            assert(std::isfinite(l2prob));
-            prefix_l2probs_k.emplace_back(l2prob);
+        call_kmer_l2kernels(seq, entropy_k, [&](kmer_t, long double l2kernel) {
+            l2kernel += prefix_l2kernels.back();
+            assert(std::isfinite(l2kernel));
+            prefix_l2kernels.emplace_back(l2kernel);
         });
 
         if (verbose)
             std::cerr << "Done indexing!" << std::endl;
     }
 
-    static long double get_match_score() { return -l2probs_kmer[1][init_kmer("A")]; }
+    static long double get_match_score() { return -std::log2(kernels_kmer[0][0]); }
 
     long double get_l2prob(size_t begin = 0,
                            size_t end = std::numeric_limits<size_t>::max()) const {
         if (end == std::numeric_limits<size_t>::max())
             end = seq.size();
 
-        long double kp1_prob = prefix_l2probs_kp1[end] - prefix_l2probs_kp1[begin];
-        long double k_prob = prefix_l2probs_k[end - 1] - prefix_l2probs_k[begin];
-
-        return kp1_prob - k_prob;
+        long double l2prob = prefix_l2kernels[end] - prefix_l2kernels[begin];
+        assert(std::isfinite(l2prob));
+        assert(l2prob <= 0.0L);
+        return l2prob;
     }
 
     long double get_l2prob(std::string_view seq_w) const {
@@ -59,6 +46,5 @@ struct SeqIndex {
     long double get_entropy(std::string_view seq_w) const { return -get_l2prob(seq_w); }
 
     std::string_view seq;
-    std::vector<long double> prefix_l2probs_kp1;
-    std::vector<long double> prefix_l2probs_k;
+    std::vector<long double> prefix_l2kernels;
 };

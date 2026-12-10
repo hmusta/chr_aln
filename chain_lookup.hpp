@@ -392,9 +392,9 @@ class ChainLookup {
     // there are more than entropy_k bases. offset is where the sequence begins in the
     // indexed one
     static ChainPenalty get_added_entropy(const SeqIndex &idx, SOffset offset, SOffset pos) {
-        const SOffset last = idx.prefix_l2probs_kp1.size() - 1;
+        const SOffset last = idx.prefix_l2kernels.size() - 1;
         const size_t at = std::clamp<SOffset>(pos + offset, 0, last);
-        return idx.prefix_l2probs_k[at] - idx.prefix_l2probs_kp1[at];
+        return idx.prefix_l2kernels[at];
     }
 
     // What a base adds can be negative, so the sum can get less from one position to a
