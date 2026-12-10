@@ -238,6 +238,8 @@ ChainScoreModel::ChainScoreModel(const ScoreModel &score_model,
         mismatch_s(0),
         m(score_model.M),
         x(score_model.X),
+        mk(score_model.M + exp_entropy[entropy_k].first),
+        xk(score_model.X + exp_entropy[entropy_k].second),
         max_gap(mx_gap),
         inv_ext_s(0),
         min_len(min_seed_len) {
@@ -282,7 +284,8 @@ ChainScore ChainScoreModel::get_mismatch_score_logodds(const SeqIndex &idx, std:
     long double est_nmm = get_mismatch_estimate(seq.size() - 1) + 1;
     long double est_nm = static_cast<long double>(seq.size() - 1) - est_nmm;
 
-    return est_nmm * x + est_nm * m + idx.get_entropy(seq);
+    std::ignore = idx;
+    return est_nmm * xk + est_nm * mk;
 }
 
 ChainScore ChainScoreModel::get_match_score_logodds(const SeqIndex &idx, std::string_view seq) const {
@@ -298,6 +301,17 @@ ChainScore ChainScoreModel::get_gap_score(Offset gap_edits) const {
     return gap_score;
 }
 
+ChainPenalty ChainScoreModel::get_match_penalty(const SeqIndex &idx, std::string_view seq) const {
+    std::ignore = idx;
+
+    if (seq.empty())
+        return 0;
+
+    long double p = ((mk - m) * seq.size() - idx.get_entropy(seq)) * 2;
+    assert(p >= 0);
+    return p;
+}
+
 ChainPenalty ChainScoreModel::get_mismatch_penalty(const SeqIndex &idx, std::string_view seq) const {
     std::ignore = idx;
 
@@ -305,7 +319,7 @@ ChainPenalty ChainScoreModel::get_mismatch_penalty(const SeqIndex &idx, std::str
         return 0;
 
     long double est_nmm = get_mismatch_estimate(seq.size() - 1) + 1;
-    long double p = (m - x) * est_nmm * 2;
+    long double p = (mk - xk) * est_nmm * 2;
     assert(p >= 0);
     return p;
 }
@@ -318,16 +332,8 @@ ChainPenalty ChainScoreModel::get_gap_penalty(const SeqIndex &target_idx,
     SOffset qdist = query_w.size();
     Offset gap_edits = std::abs(dist - qdist);
 
-    ChainPenalty gp = m * gap_edits - get_gap_score(gap_edits) * 2;
+    ChainPenalty gp = mk * gap_edits - get_gap_score(gap_edits) * 2;
     assert(gap_edits == 0 || gp > 0);
-
-    if (dist > qdist) {
-        // TODO: for now, we assume that the beginning is a single indel
-        std::string_view target_indel(target_w.data(), dist - qdist);
-        gp += target_idx.get_entropy(target_indel);
-        assert(gp > 0);
-        std::ignore = query_idx;
-    }
 
     return gp;
 }

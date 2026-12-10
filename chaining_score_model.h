@@ -52,6 +52,7 @@ struct ChainScoreModel {
     ChainScore get_match_score_logodds(const SeqIndex &idx, std::string_view seq) const;
     ChainScore get_gap_score(Offset gap_edits) const;
 
+    ChainPenalty get_match_penalty(const SeqIndex &idx, std::string_view seq) const;
     ChainPenalty get_mismatch_penalty(const SeqIndex &idx, std::string_view seq) const;
     ChainPenalty get_gap_penalty(const SeqIndex &target_idx,
                                  std::string_view target_w,
@@ -94,6 +95,8 @@ struct ChainScoreModel {
     long double x = 0.0;
     long double xx = 0.0;
     long double lxstar = 0.0;
+    long double mk = 0.0;
+    long double xk = 0.0;
     SOffset max_gap;
 
     ChainScore inv_ext_s;
@@ -107,6 +110,8 @@ inline std::ostream& operator<<(std::ostream &out, const ChainScoreModel &a) {
     out << "chain params: "
         << "m: " << a.m << "\t"
         << "x: " << a.x << "\t"
+        << "mk: " << a.mk << "\t"
+        << "xk: " << a.xk << "\t"
         << "gopen: " << a.open << "\t"
         << "c1 (lin.): " << a.c1 << "\t"
         << "c2 (mm.): " << a.c2 << "\t"
