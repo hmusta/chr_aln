@@ -785,8 +785,9 @@ struct ChainCase {
 } // namespace
 
 // A short inverted seed next to two forward seeds that follow each other directly. The
-// step between the two has no penalty and opening an inversion has one, so the inverted
-// seed is not in the chain.
+// step between the two has the match penalty of the second one alone, and an inversion
+// between them has that and the penalty of opening it, so the inverted seed is not in
+// the chain.
 TEST(ChainingTest, SpuriousShortInvSeedIsSkipped) {
     ChainCase c;
     c.target = fixed_seq(1, 300);
@@ -943,22 +944,6 @@ TEST(ChainingTest, BestInversionIsNotTheFirstOneTried) {
     EXPECT_EQ(std::vector<Ranges>({ first, last }), c.chain());
 }
 
-// Without inversions, the chain is the one with the least penalty, and an anchor is only
-// tried after the anchors that it can follow within the bound on that penalty. Four seeds
-// that follow each other directly have no penalty at all, so the bound stays at its
-// first value, and the first seed is too far before the last one to be tried with it.
-// The chain still has all four.
-TEST(ChainingTest, ForwardSeedsOutsideTheWindowAreNotNeeded) {
-    ChainCase c;
-    c.target = fixed_seq(9, 8000);
-    std::vector<Ranges> seeds;
-    for (size_t begin = 0; begin < c.target.size(); begin += 2000) {
-        seeds.emplace_back(c.forward(begin, begin + 2000));
-    }
-
-    EXPECT_EQ(seeds, c.chain(false));
-}
-
 // Two forward seeds with four bases between them in the target and one in the query, so
 // the first seed and the start of the chain are both on lower diagonals than the second
 // seed. In the lookup for the second seed, the start comes up first, since the least
@@ -978,36 +963,29 @@ TEST(ChainingTest, BestForwardSeedBeforeIsNotTheFirstOneLookedUpByPenalty) {
 // The example with which the paper that the chainer without inversions follows shows
 // that ChainX could miss the best chain (Observation 2 of Rizzo, Caceres and Makinen,
 // "Practical colinear chaining on sequences revisited"), with every length times six and
-// the first seed 400 bases longer. The query is the target, which has three copies of 12
+// the first seed 200 bases longer. The query is the target, which has three copies of 12
 // bases in a row. The first and the last seed are on the diagonal, and the two in
 // between match two of the copies with the two after or before them. The best chain has
-// the first and the last seed, with an unanchored stretch of 18 bases between them.
+// the first and the last seed, with an unanchored stretch of 18 bases between them, and
+// not one of the two in between, which takes two gaps of 12 bases.
 //
 // ChainX left out an anchor before another one if the two begin more bases apart than
-// its bound. The first seed begins 424 bases before the last one, though it ends 18
-// bases before it. So with a bound of 423, ChainX goes from the first seed through one
-// of the others, which takes two gaps of 12 bases, and since the penalty of that is
-// within the bound, it stops there. With a bound of 424, the last seed is tried after
-// the first one. In the paper, a gap base has a penalty of one and a seed has none, so
-// the two gaps are within a bound of 9. Here a gap base has more than two and a base of
-// a seed has its match penalty, so the first seed has to begin further back for the
-// bound to leave it out and still have the chain within it, and its bases are four that
-// repeat, each after three other ones, which is what has the least match penalty.
+// its bound, and the first seed begins 224 bases before the last one. In the paper, a
+// seed has no penalty, so the chain through one of the seeds in between is within a
+// bound that leaves the first seed out for the last one, and ChainX stops there. Here
+// every base of the target has a penalty of more than one, in a seed too. So a bound
+// that a chain is within is more than the target has bases and leaves nothing out, and
+// every way of chaining finds the best chain, whatever bound it starts from.
 TEST(ChainingTest, BestChainOfTheChainXCounterexample) {
     const std::string copy = fixed_seq(11, 12);
-    std::string begin;
-    while (begin.size() < 400) {
-        begin += "ACGT";
-    }
-
     ChainCase c;
-    c.target = begin + copy + copy + copy + fixed_seq(12, 6);
+    c.target = fixed_seq(10, 200) + copy + copy + copy + fixed_seq(12, 6);
     c.query = c.target;
 
-    Ranges first(0, 406, false, 0, 406, false);
-    Ranges copy_before(400, 424, false, 412, 436, false);
-    Ranges copy_after(412, 436, false, 400, 424, false);
-    Ranges last(424, 442, false, 424, 442, false);
+    Ranges first(0, 206, false, 0, 206, false);
+    Ranges copy_before(200, 224, false, 212, 236, false);
+    Ranges copy_after(212, 236, false, 200, 224, false);
+    Ranges last(224, 242, false, 224, 242, false);
     c.anchors = { first, copy_before, copy_after, last };
 
     const std::vector<Ranges> best({ first, last });
@@ -1015,43 +993,34 @@ TEST(ChainingTest, BestChainOfTheChainXCounterexample) {
     EXPECT_EQ(best, c.chain());
     EXPECT_EQ(best, c.chain_forward(ForwardChaining::LOOKUPS));
     EXPECT_EQ(best, c.chain_forward(ForwardChaining::BOUNDS));
-    EXPECT_EQ(best, c.chain_forward(ForwardChaining::BOUNDS, 423));
 
     // with a bound that no chain is within, the passes go on until one is
     EXPECT_EQ(best, c.chain_forward(ForwardChaining::LOOKUPS, 1));
-
-    const std::vector<Ranges> chainx = c.chain_forward(ForwardChaining::CHAINX, 423);
-    ASSERT_EQ(3u, chainx.size());
-    EXPECT_EQ(first, chainx[0]);
-    EXPECT_TRUE(chainx[1] == copy_before || chainx[1] == copy_after) << chainx[1];
-    EXPECT_EQ(last, chainx[2]);
-
-    EXPECT_EQ(best, c.chain_forward(ForwardChaining::CHAINX, 424));
+    EXPECT_EQ(best, c.chain_forward(ForwardChaining::BOUNDS, 223));
+    EXPECT_EQ(best, c.chain_forward(ForwardChaining::CHAINX, 223));
 }
 
-// Two forward seeds with 160 bases of the query between them. A gap in the query has
-// nothing for its bases, whichever they are, so it has much less than a stretch of that
-// many, and what is taken as the least that the two seeds can have between them must
-// not be more than that. If it is, a chain through both seems to have more than the
-// best chain without inversions, and they are left out.
-TEST(ChainingTest, GapOfOneRepeatedBaseInQueryIsNotRuledOut) {
+// Two forward seeds with 160 bases of the query between them and none of the target, so
+// the step from one to the other is a gap. A base of a gap has less than a base of a
+// stretch, so what is taken as the least that the two seeds can have between them must
+// not be what a stretch of that many bases has. If it is, a chain through both seems to
+// have more than the best chain without inversions, and they are left out.
+TEST(ChainingTest, GapInQueryIsNotRuledOut) {
     ChainCase c;
     c.target = fixed_seq(1, 80);
     c.inverted(8, 32);
     Ranges first = c.forward(0, 40);
-    c.query += std::string(160, 'A');
+    c.query += fixed_seq(2, 160);
     Ranges second = c.forward(40, 80);
 
     EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain(false));
     EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain());
 }
 
-// The same with 160 bases of the target that are all the same base. A gap in the target
-// has the entropy of its bases, which is next to nothing for these, so it has much less
-// than a gap of as many other bases, and less than a stretch of that many.
-TEST(ChainingTest, GapOfOneRepeatedBaseInTargetIsNotRuledOut) {
+// the same with 160 bases of the target between them and none of the query
+TEST(ChainingTest, GapInTargetIsNotRuledOut) {
     ChainCase c;
-    c.target = fixed_seq(1, 40) + std::string(160, 'A') + fixed_seq(2, 40);
+    c.target = fixed_seq(1, 40) + fixed_seq(2, 160) + fixed_seq(3, 40);
     c.inverted(8, 32);
     Ranges first = c.forward(0, 40);
     Ranges second = c.forward(200, 240);
