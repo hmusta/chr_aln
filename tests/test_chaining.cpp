@@ -978,29 +978,36 @@ TEST(ChainingTest, BestForwardSeedBeforeIsNotTheFirstOneLookedUpByPenalty) {
 // The example with which the paper that the chainer without inversions follows shows
 // that ChainX could miss the best chain (Observation 2 of Rizzo, Caceres and Makinen,
 // "Practical colinear chaining on sequences revisited"), with every length times six and
-// the first seed 200 bases longer. The query is the target, which has three copies of 12
+// the first seed 400 bases longer. The query is the target, which has three copies of 12
 // bases in a row. The first and the last seed are on the diagonal, and the two in
 // between match two of the copies with the two after or before them. The best chain has
 // the first and the last seed, with an unanchored stretch of 18 bases between them.
 //
 // ChainX left out an anchor before another one if the two begin more bases apart than
-// its bound. The first seed begins 224 bases before the last one, though it ends 18
-// bases before it. So with a bound of 223, ChainX goes from the first seed through one
+// its bound. The first seed begins 424 bases before the last one, though it ends 18
+// bases before it. So with a bound of 423, ChainX goes from the first seed through one
 // of the others, which takes two gaps of 12 bases, and since the penalty of that is
-// within the bound, it stops there. With a bound of 224, the last seed is tried after
-// the first one. In the paper, a gap base has a penalty of one, so the two gaps are
-// within a bound of 9. Here it has more than two, so the first seed has to begin
-// further back for the bound to leave it out and still have the two gaps within it.
+// within the bound, it stops there. With a bound of 424, the last seed is tried after
+// the first one. In the paper, a gap base has a penalty of one and a seed has none, so
+// the two gaps are within a bound of 9. Here a gap base has more than two and a base of
+// a seed has its match penalty, so the first seed has to begin further back for the
+// bound to leave it out and still have the chain within it, and its bases are four that
+// repeat, each after three other ones, which is what has the least match penalty.
 TEST(ChainingTest, BestChainOfTheChainXCounterexample) {
     const std::string copy = fixed_seq(11, 12);
+    std::string begin;
+    while (begin.size() < 400) {
+        begin += "ACGT";
+    }
+
     ChainCase c;
-    c.target = fixed_seq(10, 200) + copy + copy + copy + fixed_seq(12, 6);
+    c.target = begin + copy + copy + copy + fixed_seq(12, 6);
     c.query = c.target;
 
-    Ranges first(0, 206, false, 0, 206, false);
-    Ranges copy_before(200, 224, false, 212, 236, false);
-    Ranges copy_after(212, 236, false, 200, 224, false);
-    Ranges last(224, 242, false, 224, 242, false);
+    Ranges first(0, 406, false, 0, 406, false);
+    Ranges copy_before(400, 424, false, 412, 436, false);
+    Ranges copy_after(412, 436, false, 400, 424, false);
+    Ranges last(424, 442, false, 424, 442, false);
     c.anchors = { first, copy_before, copy_after, last };
 
     const std::vector<Ranges> best({ first, last });
@@ -1008,18 +1015,18 @@ TEST(ChainingTest, BestChainOfTheChainXCounterexample) {
     EXPECT_EQ(best, c.chain());
     EXPECT_EQ(best, c.chain_forward(ForwardChaining::LOOKUPS));
     EXPECT_EQ(best, c.chain_forward(ForwardChaining::BOUNDS));
-    EXPECT_EQ(best, c.chain_forward(ForwardChaining::BOUNDS, 223));
+    EXPECT_EQ(best, c.chain_forward(ForwardChaining::BOUNDS, 423));
 
     // with a bound that no chain is within, the passes go on until one is
     EXPECT_EQ(best, c.chain_forward(ForwardChaining::LOOKUPS, 1));
 
-    const std::vector<Ranges> chainx = c.chain_forward(ForwardChaining::CHAINX, 223);
+    const std::vector<Ranges> chainx = c.chain_forward(ForwardChaining::CHAINX, 423);
     ASSERT_EQ(3u, chainx.size());
     EXPECT_EQ(first, chainx[0]);
     EXPECT_TRUE(chainx[1] == copy_before || chainx[1] == copy_after) << chainx[1];
     EXPECT_EQ(last, chainx[2]);
 
-    EXPECT_EQ(best, c.chain_forward(ForwardChaining::CHAINX, 224));
+    EXPECT_EQ(best, c.chain_forward(ForwardChaining::CHAINX, 424));
 }
 
 // Two forward seeds with 160 bases of the query between them. A gap in the query has
@@ -1053,9 +1060,9 @@ TEST(ChainingTest, GapOfOneRepeatedBaseInTargetIsNotRuledOut) {
     EXPECT_EQ(std::vector<Ranges>({ first, second }), c.chain());
 }
 
-// A gap has at least get_min_run_base() plus the sum of get_min_run_rate() over the
-// bases that are gapped in it, for each run of bases of a target that has bases of all
-// kinds and bases that repeat, and the same for the query.
+// A gap has at least get_min_run_base() plus get_min_run_rate() for each of the bases
+// that are gapped in it, for each run of bases of a target that has bases of all kinds
+// and bases that repeat, and the same for the query.
 TEST(ChainLookupTest, GapHasAtLeastTheRatesOfItsBases) {
     const std::string target = fixed_seq(5, 20) + std::string(12, 'A') + "CACACACACA" + fixed_seq(6, 8);
     const std::string query = fixed_seq(7, 10) + "GTTGTTGTTGTT" + fixed_seq(8, 10);
@@ -1071,7 +1078,7 @@ TEST(ChainLookupTest, GapHasAtLeastTheRatesOfItsBases) {
         for (size_t begin = 0; begin < seq.size(); ++begin) {
             ChainPenalty min_penalty = lookup.get_min_run_base();
             for (size_t end = begin + 1; end <= seq.size(); ++end) {
-                min_penalty += lookup.get_min_run_rate(in_query, end - 1);
+                min_penalty += lookup.get_min_run_rate();
                 const std::string_view run = seq.substr(begin, end - begin);
                 const ChainStep step{ in_query ? std::string_view() : run, in_query ? run : std::string_view(), 0 };
                 EXPECT_LE(min_penalty, lookup.get_penalty(step) + ChainLookup::slack)

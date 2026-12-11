@@ -238,12 +238,14 @@ ChainScoreModel::ChainScoreModel(const ScoreModel &score_model,
         mismatch_s(0),
         m(score_model.M),
         x(score_model.X),
-        mk(score_model.M + exp_entropy[entropy_k].first),
-        xk(score_model.X + exp_entropy[entropy_k].second),
+        mk(score_model.M + exp_entropy_kmer[entropy_k].first),
+        xk(score_model.X + exp_entropy_kmer[entropy_k].second),
         max_gap(mx_gap),
         inv_ext_s(0),
         min_len(min_seed_len) {
     assert(score_model.model_type == ScoreModel::ModelType::GAP_LOG);
+    assert(mk > 0);
+    assert(xk < 0);
 
     std::tie(est_mismatches, c2) = generate_mismatch_scores(score_model, min_seed_len, verbose);
     assert(c2 >= 0.0L);
@@ -302,8 +304,6 @@ ChainScore ChainScoreModel::get_gap_score(Offset gap_edits) const {
 }
 
 ChainPenalty ChainScoreModel::get_match_penalty(const SeqIndex &idx, std::string_view seq) const {
-    std::ignore = idx;
-
     if (seq.empty())
         return 0;
 
@@ -314,28 +314,48 @@ ChainPenalty ChainScoreModel::get_match_penalty(const SeqIndex &idx, std::string
 
 ChainPenalty ChainScoreModel::get_mismatch_penalty(const SeqIndex &idx, std::string_view seq) const {
     std::ignore = idx;
+    return get_mismatch_penalty(seq.size());
+}
 
-    if (seq.empty())
+ChainPenalty ChainScoreModel::get_mismatch_penalty(SOffset len) const {
+    if (!len)
         return 0;
 
-    long double est_nmm = get_mismatch_estimate(seq.size() - 1) + 1;
-    long double p = (mk - xk) * est_nmm * 2;
+    long double est_nmm = get_mismatch_estimate(len - 1) + 1;
+    long double p = ((mk - xk) * est_nmm) * 2;
     assert(p >= 0);
     return p;
+}
+
+ChainPenalty ChainScoreModel::get_mismatch_penalty_slope() const {
+    return (mk - xk) * c2 * 2;
 }
 
 ChainPenalty ChainScoreModel::get_gap_penalty(const SeqIndex &target_idx,
                                               std::string_view target_w,
                                               const SeqIndex &query_idx,
                                               std::string_view query_w) const {
+    std::ignore = target_idx;
+    std::ignore = query_idx;
+
     SOffset dist = target_w.size();
     SOffset qdist = query_w.size();
-    Offset gap_edits = std::abs(dist - qdist);
+    return get_gap_penalty(std::abs(dist - qdist));
+}
 
+ChainPenalty ChainScoreModel::get_gap_penalty(SOffset gap_edits) const {
     ChainPenalty gp = mk * gap_edits - get_gap_score(gap_edits) * 2;
     assert(gap_edits == 0 || gp > 0);
 
     return gp;
+}
+
+ChainPenalty ChainScoreModel::get_gap_penalty_base() const {
+    return open * 2;
+}
+
+ChainPenalty ChainScoreModel::get_gap_penalty_slope() const {
+    return mk + c1 * 2;
 }
 
 ChainPenalty ChainScoreModel::get_inv_penalty(Offset inv_len, bool open) const {

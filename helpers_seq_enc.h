@@ -43,9 +43,13 @@ inline unsigned char sanitize_nuc(unsigned char c) {
 
 std::string reverse_complement(std::string_view fw);
 
-// the character of each code, so that seq_ntext_table[alph_ext[e]] is e: the first one
-// that has that code, which is the upper case one, and T before U
-static const std::string alph_ext = []() {
+// The character of each code, so that seq_ntext_table[alph_ext[e]] is e: the first one
+// that has that code, which is the upper case one, and T before U. The inline functions
+// below read these two while the tables are filled, before main(), and each of them is
+// one function for all files. So these are one string for all files too, which is there
+// before any of the tables is filled: as a string of each file, the one that a function
+// reads can be that of a file that comes later
+inline const std::string alph_ext = []() {
     std::string alph_ext(alph_size_ext, '\0');
     for (size_t i = 0; i < 256; ++i) {
         const unsigned char code = seq_ntext_table[i];
@@ -56,7 +60,7 @@ static const std::string alph_ext = []() {
     assert(std::ranges::find(alph_ext, '\0') == alph_ext.end());
     return alph_ext;
 }();
-static const std::string alph = alph_ext.substr(0, alph_size);
+inline const std::string alph = alph_ext.substr(0, alph_size);
 
 static const long double n_probs[256]
     = { 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00, 0.00,
@@ -302,7 +306,7 @@ static const std::vector<std::pair<long double, long double>> exp_entropy_kmer =
 
                 long double l2prob_ab = l2denom_a + l2denom_b;
                 long double prob_ab = std::exp2(l2prob_ab);
-                long double entry_ab = (-std::log2(1.0L - num) + l2prob_ab) * prob_ab;
+                long double entry_ab = (-std::log2(prob_ab - num) + l2prob_ab) * prob_ab;
                 assert(std::isfinite(entry_ab));
                 x_ent += entry_ab;
                 x_ent_total_prob += prob_ab;

@@ -176,6 +176,7 @@ ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L
     X = std::log2(e_s) - l2s_m1 + l2p_i_c;
 
     long double me = SeqIndex::get_match_score();
+    long double xe = SeqIndex::get_mismatch_score();
 
     if (verbose) {
         std::cout << "P(I) = " << std::exp2(l2p_i) << " 1-P(I) = " << std::exp2(l2p_i_c) << " E[L]: " << mean
@@ -183,13 +184,13 @@ ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L
                 << "\tM = " << M
                 << "\tX = " << X
                 << "\tM1 = " << M + me
-                << "\tX1 = " << X + me
+                << "\tX1 = " << X + xe
                 << "\tO = " << O << "\tE_1(log term) = " << a << "\tE_2(lin term) = " << b
                 << std::endl;
     }
 
     assert(M + me > 0);
-    assert(X + me < 0);
+    assert(X + xe < 0);
     assert(M > X);
     assert(O <= 0);
     assert(a <= 0);

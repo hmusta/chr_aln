@@ -59,6 +59,19 @@ struct ChainScoreModel {
                                  const SeqIndex &query_idx,
                                  std::string_view query_w) const;
 
+    // the mismatch penalty of an unanchored stretch of len bases and the penalty of a
+    // gap of gap_edits bases, which only depend on these
+    ChainPenalty get_mismatch_penalty(SOffset len) const;
+    ChainPenalty get_gap_penalty(SOffset gap_edits) const;
+
+    // What the two have at least. Past the end of the table of estimates, the mismatch
+    // penalty of a stretch grows by get_mismatch_penalty_slope() per base. A gap has
+    // get_gap_penalty_base() plus get_gap_penalty_slope() per base, plus something for
+    // the logarithm of its length, which is not negative if h is not
+    ChainPenalty get_mismatch_penalty_slope() const;
+    ChainPenalty get_gap_penalty_base() const;
+    ChainPenalty get_gap_penalty_slope() const;
+
     // the penalty of an inversion of inv_len bases of the query, with or without what
     // opening it adds
     ChainPenalty get_inv_penalty(Offset inv_len, bool open) const;
@@ -97,6 +110,14 @@ struct ChainScoreModel {
     long double lxstar = 0.0;
     long double mk = 0.0;
     long double xk = 0.0;
+
+    // A penalty is mk for each base that it is for, less twice the score. With that
+    // alone, an anchor of which the bases add more to the entropy than expected has a
+    // negative penalty. So each base of the target and of the query has this on top:
+    // what a base adds to the entropy at most, less what is expected. Each of them is
+    // in one anchor, stretch or gap of a chain, so all chains of two sequences get the
+    // same on top, and no penalty is negative
+    long double base_p = 0.0;
     SOffset max_gap;
 
     ChainScore inv_ext_s;
@@ -112,6 +133,7 @@ inline std::ostream& operator<<(std::ostream &out, const ChainScoreModel &a) {
         << "x: " << a.x << "\t"
         << "mk: " << a.mk << "\t"
         << "xk: " << a.xk << "\t"
+        << "base_p: " << a.base_p << "\t"
         << "gopen: " << a.open << "\t"
         << "c1 (lin.): " << a.c1 << "\t"
         << "c2 (mm.): " << a.c2 << "\t"
