@@ -13,10 +13,9 @@ struct ScoreModel {
         EDIT_DISTANCE,
         GAP_LINEAR,
         GAP_AFFINE,
-        GAP_2P_AFFINE,
-        GAP_LOG
+        GAP_2P_AFFINE
     };
-    static const std::array<std::string, 5> model_type_str;
+    static const std::array<std::string, 4> model_type_str;
 
     static constexpr Penalty inf_p = std::numeric_limits<Penalty>::max() / 4;
     static constexpr Score ninf_s = std::numeric_limits<Score>::min() / 4;
@@ -47,15 +46,6 @@ struct ScoreModel {
     SOffset gap_switch;
     Penalty penalty_diff;
     Penalty max_pen;
-
-    long double M = 0;
-    long double X = 0;
-    long double Mk = 0;
-    long double Xk = 0;
-    long double O = 0;
-    long double a = 0;
-    long double b = 0;
-    long double p = 0;
 
     ScoreModel(const ScoreModel&) = default;
     ScoreModel(ScoreModel&&) = default;
@@ -91,8 +81,6 @@ struct ScoreModel {
         assert(match_s > gap_ext_s * 2);
         assert(gap_ext_p == static_cast<Penalty>(match_s - gap_ext_s * 2));
     }
-
-    ScoreModel(long double e_s, long double e_i, long double e, size_t long_indel_cutoff, bool verbose = false);
 
     ScoreModel(Score m, Score x, Score o1, Score e1, Score o2, Score e2, Score io, Score ie, Score idf = 1)
           : match_s(m), mismatch_s(x),
@@ -193,8 +181,6 @@ struct ScoreModel {
     ScoreModel(Score m, Score x, Score o, Score e, Score io, Score ie, Score idf = 1)
         : ScoreModel(m, x, o, e, o, e, io, ie, idf) {}
 
-    static ScoreModel get_model_from_gaplog(const ScoreModel &a);
-
     const std::string& get_model_str() const {
         assert(model_type < model_type_str.size());
         return model_type_str[model_type];
@@ -207,14 +193,10 @@ struct ScoreModel {
     }
 
     Score get_gap_score(SOffset gap_length) const {
-        if (model_type != ModelType::GAP_LOG) {
-            return gap_length > 0
-                ? std::max(gap_open_s + gap_ext_s * gap_length,
-                        gap_open2_s + gap_ext2_s * gap_length)
-                : 0;
-        } else {
-            return gap_length > 0 ? -O - a * std::log(gap_length) - b * gap_length : 0.0;
-        }
+        return gap_length > 0
+            ? std::max(gap_open_s + gap_ext_s * gap_length,
+                       gap_open2_s + gap_ext2_s * gap_length)
+            : 0;
     }
 
     Penalty get_gap_penalty(SOffset gap_length) const {

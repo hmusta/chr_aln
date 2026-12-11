@@ -35,16 +35,30 @@ struct ChainScoreModel {
         assert(inv_open_s <= 0);
     }
 
-    ChainScoreModel(const ScoreModel &score_model,
+    // The model for sequences with a substitution rate of e_s, a rate of substitutions
+    // and short indels of e_i and an error rate of e, where an indel is long from
+    // long_indel_cutoff bases. It has the scores of a match, of a mismatch and of a gap,
+    // with a logarithmic and a linear term for its length, and the penalty of each
+    ChainScoreModel(long double e_s,
+                    long double e_i,
+                    long double e,
+                    size_t long_indel_cutoff,
                     size_t min_seed_len,
                     size_t mx_gap = max_offset,
                     bool verbose = false);
 
-    ScoreModel get_connection_score_model(long double e_s,
-                                          long double e_i,
-                                          long double e,
-                                          size_t long_indel_cutoff,
-                                          bool verbose = false) const;
+    // the model for what is between the anchors of a chain made with this one, which
+    // has the substitution rate that this one estimates there, and the other rates
+    // scaled to it. The rates are the ones that this model is for
+    ChainScoreModel get_connection_score_model(long double e_s,
+                                               long double e_i,
+                                               long double e,
+                                               size_t long_indel_cutoff,
+                                               bool verbose = false) const;
+
+    // the model with integer scores and penalties and a two-piece affine gap that is
+    // closest to this one, see fit_two_piece_affine()
+    ScoreModel get_score_model() const;
 
     long double get_mismatch_estimate(size_t len) const;
 

@@ -36,13 +36,10 @@ int main(int argc, char** argv) {
     SOffset k = 31;
     SOffset max_gap = max_offset;
 
-    ScoreModel score_model_log(0.005, 0.007, 0.02, 26, verbose);
-    std::cout << "\n";
-
-    ChainScoreModel chain_score_model(score_model_log, k, max_gap, verbose);
+    ChainScoreModel chain_score_model(0.005, 0.007, 0.02, 26, k, max_gap, verbose);
     std::cout << "\n" << chain_score_model << "\n";
 
-    ScoreModel score_model = ScoreModel::get_model_from_gaplog(chain_score_model.get_connection_score_model(0.005, 0.007, 0.02, 26));
+    ScoreModel score_model = chain_score_model.get_connection_score_model(0.005, 0.007, 0.02, 26).get_score_model();
     std::cout << score_model << "\n" << std::endl;
 
     if (argc <= 6) {

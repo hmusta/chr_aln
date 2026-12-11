@@ -151,7 +151,7 @@ std::unique_ptr<ChainCase> make_case(unsigned seed, int max_pieces) {
     return std::make_unique<ChainCase>(seed, max_pieces, std::move(target), std::move(query), std::move(anchors));
 }
 
-ChainScoreModel make_model() { return ChainScoreModel(ScoreModel(0.005, 0.007, 0.02, 26), 16); }
+ChainScoreModel make_model() { return ChainScoreModel(0.005, 0.007, 0.02, 26, 16); }
 
 // the cases of the first num_seeds seeds, which are made once
 const std::vector<std::unique_ptr<ChainCase>>& get_cases(int max_pieces, unsigned num_seeds) {

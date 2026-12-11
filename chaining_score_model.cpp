@@ -3,6 +3,7 @@
 #include "helpers_math.h"
 #include "helpers_optim.h"
 #include "offset_vector.hpp"
+#include "two_piece_affine_fit.hpp"
 
 struct Mass {
     long double pmf;
@@ -10,11 +11,212 @@ struct Mass {
     long double sf;
 };
 
-ScoreModel ChainScoreModel::get_connection_score_model(long double e_s,
-                                                       long double e_i,
-                                                       long double e,
-                                                       size_t long_indel_cutoff,
-                                                       bool verbose) const {
+static std::tuple<long double, long double, long double, long double, long double>
+polylog_and_partial(long double z, long double q, size_t l_s,
+                    long double rel_tol = std::numeric_limits<long double>::epsilon()) {
+    assert(l_s >= 1);
+    assert(0.0 < q);
+    assert(q <= 1.0);
+
+    long double lq = std::log(q);
+    long double llq = 0.0;
+
+    long double zm1 = z - 1;
+    assert(q < 1.0 || z > 1.0);
+
+    long double li = 0;
+    long double li_part = 0;
+    long double dli = 0;
+    long double dli_part = 0;
+    long double li_part_sub = 0.0;
+    long double dli_part_sub = 0.0;
+
+    for (size_t l = 1; ; ++l) {
+        if (l == l_s) {
+            li_part_sub = li;
+            dli_part_sub = dli;
+
+            if (q == 1.0) {
+                const long double inf = std::numeric_limits<long double>::infinity();
+                li  = z > 1.0L ? std::riemann_zeta(z) : inf;
+                dli = zm1 > 1.0L ? std::riemann_zeta(zm1) : inf;
+                break;
+            }
+        }
+
+        llq += lq;
+        long double ll = std::log(static_cast<long double>(l));
+        long double zmll = zm1 * ll;
+        long double zll = zmll + ll;
+
+        long double term = std::exp(llq - zll);
+        long double dterm = std::exp(llq - zmll);
+
+        long double old_li = li;
+        long double old_dli = dli;
+        li += term;
+        dli += dterm;
+
+        if (l > l_s && li - old_li <= rel_tol && dli - old_dli <= rel_tol)
+            break;
+    }
+
+    assert(li >= li_part_sub);
+    assert(dli >= dli_part_sub);
+    li_part = li - li_part_sub;
+    dli_part = dli - dli_part_sub;
+
+    long double mean = dli / li;
+    assert(mean > 0.0);
+
+    long double l_s_est = dli_part / li_part - mean;
+
+    dli /= q;
+    dli_part /= q;
+
+    return std::make_tuple(li, li_part, dli, dli_part, l_s_est);
+}
+
+// The scores of the log-gap model for sequences with a substitution rate of e_s, a rate
+// of substitutions and short indels of e_i and an error rate of e, where an indel is
+// long from L bases: the log-probabilities of a match and of a mismatch, and of an
+// indel of k bases as O + a * log2(k) + b * k
+struct LogGapScores {
+    long double M;
+    long double X;
+    long double O;
+    long double a;
+    long double b;
+};
+
+static LogGapScores fit_log_gap_scores(long double e_s, long double e_i, long double e, size_t L, bool verbose) {
+    assert(e >= e_i);
+    assert(e_i >= e_s);
+
+    if (verbose)
+        std::cout << "sub rate: " << e_s << " sub+short indel: " << e_i << " error: " << e << " L_s: " << L << std::endl;
+
+    long double r_short = (odds(e_i) - odds(e_s)) / (odds(e) - odds(e_s));
+    assert(r_short >= 0.0);
+    assert(r_short <= 1.0);
+
+    long double r_long = 1.0 - r_short;
+    long double l_s = L;
+
+    auto get_error = [&](long double z, long double q) {
+        auto [li, li_part, dli, dli_part, l_s_est] = polylog_and_partial(z, q, L);
+
+        long double r_long_est = dli_part / dli;
+        assert(r_long_est >= 0.0);
+        assert(r_long_est <= 1.0);
+
+        long double r_long_err = r_long_est - r_long;
+        r_long_err = r_long_err * r_long_err;
+
+        return std::make_pair(r_long_est, r_long_err);
+    };
+
+    auto get_params = [L,e,me=1.0-e,num=e-e_s,l2num=std::log2(e-e_s)](long double z, long double q) {
+        auto [li, li_part, dli, dli_part, l_s_est] = polylog_and_partial(z, q, L);
+        long double li_zm = dli * q;
+        long double mean = li_zm / li;
+
+        long double denom = num + mean * me;
+        long double l2p_i = l2num - std::log2(denom);
+
+        long double O = l2p_i - std::log2(li);
+        assert(O <= 0.0);
+
+        long double a = -z;
+        assert(a <= 0.0);
+
+        long double b = std::log2(q);
+        assert(b <= 0.0);
+
+        return std::make_tuple(O, a, b, l2p_i, mean);
+    };
+
+    auto get_z = [&](long double q) { return -l_s * std::log2(q); };
+
+    constexpr long double etol = std::numeric_limits<long double>::epsilon();
+
+    auto [q, err, _, __] = brent_minimize(
+        [&](long double q) { return get_error(get_z(q), q).second; },
+        0.0L, 1.0L, etol
+    );
+
+    long double z = get_z(q);
+
+    auto print_fit = [&](bool init = false) {
+        assert(q > 0.0);
+        assert(q < 1.0);
+        assert(z > 0.0);
+
+        std::cerr << (!init ? "Fit: " : "Init: ") << "z: " << z << " ";
+        std::cerr << "log2q: " << std::log2(q) << " ";
+        std::cerr << "r: " << r_long
+                // << " r_est: " << r_long_est
+                << " "
+                << "L: " << L
+                //   << " L_est: " << l_s_est
+                << "\t"
+                //   << "z_err: " << z_err
+                //   << " q_err: " << q_err
+                //   << " "
+                //   << "r_err: " << r_err
+                //   << " l_err: " << l_err
+                //   << " "
+                << "err: " << err << "\t"
+                << "etol: " << etol
+                << std::endl;
+    };
+
+    if (verbose)
+        print_fit(true);
+
+    long double O;
+    long double a;
+    long double b;
+    long double mean;
+    long double l2p_i;
+    std::tie(O, a, b, l2p_i, mean) = get_params(z, q);
+    long double lp_i = l2p_i * M_LN2;
+
+    long double lp_i_c = log1mexp(lp_i);
+    long double l2p_i_c = lp_i_c / M_LN2;
+
+    const long double M = l2p_i_c + std::log1p(-e_s) / M_LN2;
+    const long double Mk = M + SeqIndex::get_match_score();
+
+    const long double X = l2p_i_c + std::log2(e_s);
+    const long double Xk = X + SeqIndex::get_mismatch_score();
+
+    if (verbose) {
+        std::cout << "P(I) = " << std::exp2(l2p_i) << " 1-P(I) = " << std::exp2(l2p_i_c) << " E[L]: " << mean
+                << "\nraw"
+                << "\tM = " << M
+                << "\tX = " << X
+                << "\tE[-log2(k)] = " << SeqIndex::get_match_score()
+                << "\tE[-log2(1-k)] = " << SeqIndex::get_mismatch_score()
+                << "\tM1 = " << Mk
+                << "\tX1 = " << Xk
+                << "\tO = " << O << "\tE_1(log term) = " << a << "\tE_2(lin term) = " << b
+                << std::endl;
+    }
+
+    assert(M > X);
+    assert(O <= 0);
+    assert(a <= 0);
+    assert(b <= 0);
+
+    return LogGapScores{ M, X, O, a, b };
+}
+
+ChainScoreModel ChainScoreModel::get_connection_score_model(long double e_s,
+                                                            long double e_i,
+                                                            long double e,
+                                                            size_t long_indel_cutoff,
+                                                            bool verbose) const {
     long double s_odds = e_s / (1.0L - e_s);
 
     long double e_s_p = get_sub_rate_est();
@@ -31,19 +233,32 @@ ScoreModel ChainScoreModel::get_connection_score_model(long double e_s,
                 << std::endl;
     }
 
-    return ScoreModel(e_s_p, e_i_p, e_p, long_indel_cutoff, verbose);
+    return ChainScoreModel(e_s_p, e_i_p, e_p, long_indel_cutoff, min_len, max_gap, verbose);
 }
 
-std::pair<std::vector<double>, double> generate_mismatch_scores(const ScoreModel &score_model,
-                                                                size_t min_len,
-                                                                bool print = false) {
+ScoreModel ChainScoreModel::get_score_model() const {
+    TwoPieceAffine fit = fit_two_piece_affine(*this, 3, true, true);
+
+    std::cerr << "Best fit: " << fit.kl << "\tis_one_piece: " << fit.is_one_piece() << std::endl;
+
+    return ScoreModel(fit.match_s,
+                      fit.mismatch_s,
+                      fit.gap_open_s,
+                      fit.gap_ext_s,
+                      fit.gap_open2_s,
+                      fit.gap_ext2_s,
+                      fit.gap_open2_s * 2,
+                      0);
+}
+
+static std::pair<std::vector<double>, double> generate_mismatch_scores(long double m,
+                                                                       long double x,
+                                                                       size_t min_len,
+                                                                       bool print = false) {
     std::vector<double> est_mismatches(min_len, 0);
     OffsetVector<Mass> masses(min_len, Mass{.pmf=0.0L, .cmf=0.0L, .sf=1.0L});
 
     constexpr long double etol = std::numeric_limits<long double>::epsilon();
-
-    long double m = score_model.M;
-    long double x = score_model.X;
 
     // M = log2(1-s) + log2(1-P(I))
     // X = log2(s) + log2(1-P(I))
@@ -229,24 +444,32 @@ std::pair<std::vector<double>, double> generate_mismatch_scores(const ScoreModel
     }
 }
 
-ChainScoreModel::ChainScoreModel(const ScoreModel &score_model,
-                        size_t min_seed_len,
-                    size_t mx_gap,
-                    bool verbose)
+ChainScoreModel::ChainScoreModel(long double e_s,
+                                 long double e_i,
+                                 long double e,
+                                 size_t long_indel_cutoff,
+                                 size_t min_seed_len,
+                                 size_t mx_gap,
+                                 bool verbose)
       : match_s(1),
         mismatch_s(0),
-        m(score_model.M),
-        x(score_model.X),
-        mk(score_model.Mk),
-        xk(score_model.Xk),
-        b(mk + std::log2(static_cast<long double>(alph_size))),
-        mp((b - m) * 2),
-        mbp((b - mk) * 2),
-        xp((b - xk) * 2),
         max_gap(mx_gap),
         inv_ext_s(0),
         min_len(min_seed_len) {
-    assert(score_model.model_type == ScoreModel::ModelType::GAP_LOG);
+    // the scores: the log-probabilities, and the log-odds of a match and of a mismatch
+    // against the background
+    const LogGapScores scores = fit_log_gap_scores(e_s, e_i, e, long_indel_cutoff, verbose);
+    m = scores.M;
+    x = scores.X;
+    mk = m + SeqIndex::get_match_score();
+    xk = x + SeqIndex::get_mismatch_score();
+
+    // the penalties
+    b = mk + std::log2(static_cast<long double>(alph_size));
+    mp = (b - m) * 2;
+    mbp = (b - mk) * 2;
+    xp = (b - xk) * 2;
+
     assert(mk > 0);
     assert(xk < 0);
     assert(mk > m);
@@ -256,14 +479,14 @@ ChainScoreModel::ChainScoreModel(const ScoreModel &score_model,
     assert(mbp >= 0);
     assert(xp >= 0);
 
-    std::tie(est_mismatches, c2) = generate_mismatch_scores(score_model, min_seed_len, verbose);
+    std::tie(est_mismatches, c2) = generate_mismatch_scores(m, x, min_seed_len, verbose);
     assert(c2 >= 0.0L);
 
-    h = -score_model.a;
-    c1 = -score_model.b;
-    open = -score_model.O;
+    h = -scores.a;
+    c1 = -scores.b;
+    open = -scores.O;
 
-    inv_open_s = compute_inv_open_s(score_model.gap_switch);
+    inv_open_s = compute_inv_open_s(long_indel_cutoff);
 
     f = c2 / c1;
 

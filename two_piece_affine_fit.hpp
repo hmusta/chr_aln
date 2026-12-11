@@ -1,5 +1,7 @@
 #pragma once
 
+#include "chaining_score_model.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -45,15 +47,19 @@ struct TwoPieceAffine {
  * Find the integer penalties closest to a log-affine (polylogarithm) scoring model,
  * together with an equivalent scoring model.
  *
- * The input model assigns, per alignment column and in bits,
- *   match:              M = log2((1 - P_I) * (1 - lambda))
- *   mismatch:           X = log2((1 - P_I) * lambda)
- *   indel of length k:  O + E1 * log2(k) + E2 * k
- * so that 2^M + 2^X + sum_k 2^(O + E1 * log2(k) + E2 * k) = 1, with E1 <= 0 the
- * (negated) power-law exponent and E2 < 0 the log2 of the exponential cutoff.
+ * The input model has, per alignment column and in bits, the scores
+ *   match:              m = log2((1 - P_I) * (1 - lambda))
+ *   mismatch:           x = log2((1 - P_I) * lambda)
+ *   indel of length k:  -open - h * log2(k) - c1 * k
+ * so that 2^m + 2^x + sum_k 2^(-open - h * log2(k) - c1 * k) = 1, with h >= 0 the
+ * power-law exponent and c1 > 0 the negated log2 of the exponential cutoff. The scores
+ * of a match and of a mismatch against the background are mk and xk.
  *
- * A column's score is its log-odds against the background: h + M for a match and
- * h_x + X for a mismatch, so a mismatch costs (h + M) - (h_x + X) bits more than a match.
+ * It also has the penalty of each of these, which is what is fitted: mbp for a match
+ * and xp for a mismatch, and for an indel of length k, get_gap_penalty_base() plus
+ * get_gap_penalty_slope() per base plus 2 * h * log2(k). A penalty is two per bit, and
+ * each base of a column has the same offset in it, so that none is negative. With
+ * match = 0, a mismatch has xp - mbp, and each base of an indel has mbp / 2 less.
  *
  * Each candidate (x, o1, e1, o2, e2) together with a scale sigma (penalty units per bit)
  * implies a distribution over the same column events, in which gap lengths follow a
@@ -65,7 +71,7 @@ struct TwoPieceAffine {
  * gap_ext_s = (match_s - e) / 2 give the same penalties, so match_s is free. Any
  * match_s in (0, e2) keeps both gap extension scores strictly negative.
  *  - integer_scores == false: match_s is the match log-odds implied by the fitted
- *    model, sigma * (h + M') / 2 in score units (which are half penalty units), rounded
+ *    model, sigma * half_a in score units (which are half penalty units), rounded
  *    down to a multiple of 1/64. Every score is then a dyadic rational, so the
  *    conversion above is exact in floating point and survives a truncating cast.
  *  - integer_scores == true: all scores are integers. That requires x, o1 and o2 to be
@@ -74,10 +80,7 @@ struct TwoPieceAffine {
  *    log-odds (which is just below e2), so gap_ext2_s = (match_s - e2) / 2 = -1.
  *    This needs e2 >= 3; e2 = 1 and e2 = 2 only admit gap_ext2_s = 0.
  *
- * @param h                background cost of a matching base in bits; half the match
- *                         log-odds h + M is charged per gap base when converting to
- *                         match = 0 penalties
- * @param h_x              background cost of a mismatching base in bits
+ * @param model            the model to fit, with its scores and penalties
  * @param e2               extension penalty of the long-gap piece; fixes the scale and
  *                         hence the magnitude of all penalties (WFA cost grows with it);
  *                         must be at least 3 if integer_scores is set
@@ -85,17 +88,28 @@ struct TwoPieceAffine {
  * @param integer_scores   restrict to penalties reachable from integer scores (see above)
  * @param max_len          cap on the gap lengths summed over
  */
-inline TwoPieceAffine fit_two_piece_affine(double M,
-                                           double X,
-                                           double O,
-                                           double E1,
-                                           double E2,
-                                           double h,
-                                           double h_x,
+inline TwoPieceAffine fit_two_piece_affine(const ChainScoreModel &model,
                                            int e2 = 1,
                                            bool allow_two_piece = true,
                                            bool integer_scores = false,
                                            size_t max_len = size_t(1) << 22) {
+    // the scores of the column events, which are their log-probabilities
+    const double M = model.m;
+    const double X = model.x;
+    const double O = -model.open;
+    const double E1 = -model.h;
+    const double E2 = -model.c1;
+
+    // what the background has for a matching and for a mismatching base
+    const double h_m = model.mk - model.m;
+    const double h_x = model.xk - model.x;
+
+    // the penalties with match = 0, in bits
+    const double x_real = (model.xp - model.mbp) / 2.0;
+    const double open_real = model.get_gap_penalty_base() / 2.0;
+    const double c = model.h;
+    const double beta = (model.get_gap_penalty_slope() - model.mbp / 2.0) / 2.0;
+
     if (!(E2 < 0.0) || E1 > 0.0 || e2 < 1)
         throw std::invalid_argument("fit_two_piece_affine: need E2 < 0, E1 <= 0, e2 >= 1");
 
@@ -139,10 +153,8 @@ inline TwoPieceAffine fit_two_piece_affine(double M,
         throw std::invalid_argument("fit_two_piece_affine: indel probability not in (0, 1)");
 
     // Real-valued starting point in match = 0 penalties (bits): the gap cost is
-    // -O + c * log2(k) + beta * k. Split lengths at a breakpoint, take the tangent at the
-    // mean length of each side, and move the breakpoint to where the tangents cross.
-    const double c = -E1;
-    const double beta = -E2 + (h + M) / 2.0;
+    // open_real + c * log2(k) + beta * k. Split lengths at a breakpoint, take the tangent
+    // at the mean length of each side, and move the breakpoint to where the tangents cross.
     double m1 = s1[K] / p_indel;
     double m2 = m1;
     if (c > 0.0) {
@@ -168,28 +180,27 @@ inline TwoPieceAffine fit_two_piece_affine(double M,
             kstar = next;
         }
     }
-    const auto tangent_open = [&](double m) { return -O + c * (std::log2(m) - 1.0 / ln2); };
+    const auto tangent_open = [&](double m) { return open_real + c * (std::log2(m) - 1.0 / ln2); };
     const auto tangent_ext = [&](double m) { return beta + c / (m * ln2); };
     const double o1_real = tangent_open(m1);
     const double o2_real = tangent_open(m2);
     const double e1_real = tangent_ext(m1);
     const double e2_real = tangent_ext(m2);
-    const double x_real = (h + M) - (h_x + X);
     if (!(e2_real > 0.0))
         throw std::invalid_argument("fit_two_piece_affine: need a positive gap extension "
-                                    "penalty, i.e. -E2 + (h + M) / 2 > 0");
+                                    "penalty with match = 0");
 
     const double sigma0 = static_cast<double>(e2) / e2_real;
 
     // Model implied by the penalties at scale sigma: mismatch rate lambda, indel
     // probability w and half the match log-odds half_a (in bits). A gap of length k has
     // probability 2^(-min(o1 + e1 * k, o2 + e2 * k) / sigma + half_a * k), and these must
-    // sum to w, while w in turn fixes half_a = (h + log2((1 - w) * (1 - lambda))) / 2.
+    // sum to w, while w in turn fixes half_a = (h_m + log2((1 - w) * (1 - lambda))) / 2.
     // In terms of t = e2 / sigma - half_a > 0, the gap mass falls and w rises with t, so
     // there is exactly one consistent solution.
     // A mismatch penalty of x at scale sigma is the difference of the two log-odds,
-    // h - h_x + log2((1 - lambda) / lambda), so lambda = odds / (odds + 2^(x / sigma))
-    const double mismatch_odds = std::exp2(h - h_x);
+    // h_m - h_x + log2((1 - lambda) / lambda), so lambda = odds / (odds + 2^(x / sigma))
+    const double mismatch_odds = std::exp2(h_m - h_x);
     struct Implied {
         double lambda;
         double w;
@@ -202,7 +213,7 @@ inline TwoPieceAffine fit_two_piece_affine(double M,
         const double kd = static_cast<double>(out.kappa);
         const double a1 = std::exp2(-o1 / sigma);
         const double a2 = std::exp2(-o2 / sigma);
-        const double log_rest = h + std::log2(1.0 - out.lambda);
+        const double log_rest = h_m + std::log2(1.0 - out.lambda);
 
         // total gap probability if every gap base carries half_a
         const auto gap_mass = [&](double half_a) {

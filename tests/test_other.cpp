@@ -620,7 +620,7 @@ TEST(MaxTree2DTest, ForEachBestWithABonusForTheRank) {
 // Opening an inversion has a score that is not above 0, so its penalty, which is minus
 // twice that, is not below 0. Extending one has no penalty in this model.
 TEST(ChainScoreModelTest, InvPenaltyIsMinusTwiceTheScore) {
-    ChainScoreModel model(ScoreModel(0.005, 0.007, 0.02, 26), 31);
+    ChainScoreModel model(0.005, 0.007, 0.02, 26, 31);
 
     EXPECT_GT(model.get_inv_penalty(0, true), 0);
     EXPECT_EQ(model.inv_open_s * -2, model.get_inv_penalty(0, true));

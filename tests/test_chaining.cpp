@@ -35,7 +35,7 @@ TEST(ChainingTest, NoOverlapNoInv) {
                         shared_prefix.size() + target_middle.size(), query.size(), false,
                         0, 0);
 
-    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 31);
+    ChainScoreModel chain_score_model(0.005, 0.007, 0.02, 26, 31);
 
     auto [chain, chain_score]
             = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc, ranges, chain_score_model);
@@ -78,7 +78,7 @@ TEST(ChainingTest, NoOverlap) {
                         shared_prefix.size() + target_middle.size(), query.size(), false,
                         0, 0);
 
-    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 31);
+    ChainScoreModel chain_score_model(0.005, 0.007, 0.02, 26, 31);
     bool check_inversions = true;
 
     auto [chain, chain_score]
@@ -125,7 +125,7 @@ TEST(ChainingTest, Overlap) {
                         shared_prefix.size() + target_middle.size() - 1, query.size(), false,
                         0, 0);
 
-    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 31);
+    ChainScoreModel chain_score_model(0.005, 0.007, 0.02, 26, 31);
     bool check_inversions = true;
 
     auto [chain, chain_score]
@@ -194,7 +194,7 @@ TEST(ChainingTest, TwoSeedInv) {
                 }
             }
 
-            ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 31);
+            ChainScoreModel chain_score_model(0.005, 0.007, 0.02, 26, 31);
             bool check_inversions = true;
 
             auto [chain, chain_score]
@@ -262,7 +262,7 @@ TEST(ChainingTest, NoShortInvBetweenOverlappingForwardSeeds) {
         ASSERT_EQ(target_gap.size(), chain_with_inv[2].size()) << chain_with_inv[2];
     }
 
-    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 31);
+    ChainScoreModel chain_score_model(0.005, 0.007, 0.02, 26, 31);
     bool check_inversions = true;
 
     auto [chain, chain_score]
@@ -342,7 +342,7 @@ TEST(ChainingTest, ExtraInvSeedDoesNotLowerScore) {
     // the two reverse-complement seeds are not on the same diagonal
     ASSERT_EQ(10, (big.rbegin + big.qend) - (small.rbegin + small.qend));
 
-    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 31);
+    ChainScoreModel chain_score_model(0.005, 0.007, 0.02, 26, 31);
     bool check_inversions = true;
 
     std::vector<Ranges> ranges { prefix, big, suffix };
@@ -417,7 +417,7 @@ TEST(ChainingTest, ExtraForwardSeedDoesNotLowerScore) {
         ASSERT_TRUE(range.check_equal(target, query, query_rc)) << range;
     }
 
-    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 16);
+    ChainScoreModel chain_score_model(0.005, 0.007, 0.02, 26, 16);
     bool check_inversions = true;
 
     std::vector<Ranges> expected = ranges;
@@ -471,7 +471,7 @@ TEST(ChainingTest, ForwardSeedBeforeInvIsChained) {
         ASSERT_TRUE(range.check_equal(target, query, query_rc)) << range;
     }
 
-    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 16);
+    ChainScoreModel chain_score_model(0.005, 0.007, 0.02, 26, 16);
     bool check_inversions = true;
 
     std::vector<Ranges> expected = ranges;
@@ -528,7 +528,7 @@ TEST(ChainingTest, InvOpenedAtFirstSeedIsChained) {
         ASSERT_TRUE(range.check_equal(target, query, query_rc)) << range;
     }
 
-    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 16);
+    ChainScoreModel chain_score_model(0.005, 0.007, 0.02, 26, 16);
     bool check_inversions = true;
 
     std::vector<Ranges> expected = ranges;
@@ -580,7 +580,7 @@ TEST(ChainingTest, ReseedTwoSeedInv) {
     auto [inv_starts, inv_ends] = compute_invs(target, query, query_rc, chain);
 
     SOffset k = 31;
-    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), k);
+    ChainScoreModel chain_score_model(0.005, 0.007, 0.02, 26, k);
     bool check_inversions = true;
 
     reseed_large_gaps(target_idx, query_idx, query_rc_idx, chain_score_model, chain, inv_starts, inv_ends, k,
@@ -652,7 +652,7 @@ TEST(ChainingTest, ReseedTrimsInvBeforeForwardSeed) {
     auto [inv_starts, inv_ends] = compute_invs(target, query, query_rc, chain);
 
     SOffset k = 31;
-    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), k);
+    ChainScoreModel chain_score_model(0.005, 0.007, 0.02, 26, k);
     bool check_inversions = true;
 
     reseed_large_gaps(target_idx, query_idx, query_rc_idx, chain_score_model, chain, inv_starts, inv_ends, k,
@@ -683,7 +683,7 @@ TEST(ChainingTest, MismatchScoring) {
     assert(seq.size() >= (entropy_k + 1) * 2);
     SeqIndex idx(seq);
 
-    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 31);
+    ChainScoreModel chain_score_model(0.005, 0.007, 0.02, 26, 31);
 
     ASSERT_EQ(idx.get_entropy(seq), idx.get_entropy());
 
@@ -751,7 +751,7 @@ struct ChainCase {
             EXPECT_TRUE(anchor.check_equal(target, query, query_rc)) << anchor;
         }
 
-        ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 16);
+        ChainScoreModel chain_score_model(0.005, 0.007, 0.02, 26, 16);
         std::vector<Ranges> ranges = anchors;
         auto [chain, chain_score] = chain_ranges(target_idx, query_idx, query_rc_idx, target, query, query_rc,
                                                  ranges, chain_score_model, chain_inversions, nthreads);
@@ -771,7 +771,7 @@ struct ChainCase {
     std::vector<Ranges> chain_forward(ForwardChaining method, ChainPenalty first_bound = 0) const {
         SeqIndex target_idx(target);
         SeqIndex query_idx(query);
-        ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 16);
+        ChainScoreModel chain_score_model(0.005, 0.007, 0.02, 26, 16);
         auto [chain, chain_score] = chain_forward_ranges(target_idx, query_idx, target, query, anchors,
                                                          chain_score_model, 1, false, method, first_bound);
         if (chain.size() < 2)
@@ -1036,7 +1036,7 @@ TEST(ChainLookupTest, GapHasAtLeastTheRatesOfItsBases) {
     const std::vector<Ranges> anchors;
     SeqIndex target_idx(target);
     SeqIndex query_idx(query);
-    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 16);
+    ChainScoreModel chain_score_model(0.005, 0.007, 0.02, 26, 16);
     ChainLookup lookup(target_idx, query_idx, target, query, chain_score_model, anchors);
     ASSERT_LT(0, lookup.get_min_run_base());
 
@@ -1069,7 +1069,7 @@ TEST(ChainLookupTest, AnchorsComeUpByWhatTheyWereAddedWith) {
                                         Ranges(100, 140, false, 100, 140, false) });
     SeqIndex target_idx(target);
     SeqIndex query_idx(query);
-    ChainScoreModel chain_score_model(ScoreModel(0.005, 0.007, 0.02, 26), 16);
+    ChainScoreModel chain_score_model(0.005, 0.007, 0.02, 26, 16);
     ChainLookup lookup(target_idx, query_idx, target, query, chain_score_model, anchors);
 
     ChainLookup::TreeRanges tree_ranges;
