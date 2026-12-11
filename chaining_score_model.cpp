@@ -11,7 +11,7 @@ struct Mass {
     long double sf;
 };
 
-static std::tuple<long double, long double, long double, long double, long double>
+static std::tuple<long double, long double, long double, long double>
 polylog_and_partial(long double z, long double q, size_t l_s,
                     long double rel_tol = std::numeric_limits<long double>::epsilon()) {
     assert(l_s >= 1);
@@ -69,12 +69,10 @@ polylog_and_partial(long double z, long double q, size_t l_s,
     long double mean = dli / li;
     assert(mean > 0.0);
 
-    long double l_s_est = dli_part / li_part - mean;
-
     dli /= q;
     dli_part /= q;
 
-    return std::make_tuple(li, li_part, dli, dli_part, l_s_est);
+    return std::make_tuple(li, li_part, dli, dli_part);
 }
 
 // The scores of the log-gap model for sequences with a substitution rate of e_s, a rate
@@ -101,7 +99,7 @@ static LogGapScores fit_log_gap_scores(long double e_s, long double e_i, long do
     long double l_s = L;
 
     auto get_error = [&](long double z, long double q) {
-        auto [li, li_part, dli, dli_part, l_s_est] = polylog_and_partial(z, q, L);
+        auto [li, li_part, dli, dli_part] = polylog_and_partial(z, q, L);
 
         long double r_long_est = dli_part / dli;
         assert(r_long_est >= 0.0);
@@ -110,11 +108,14 @@ static LogGapScores fit_log_gap_scores(long double e_s, long double e_i, long do
         long double r_long_err = r_long_est - r_long;
         r_long_err = r_long_err * r_long_err;
 
-        return std::make_pair(r_long_est, r_long_err);
+        long double l_s_err = l_s + z / std::log(q);
+        l_s_err = l_s_err * l_s_err;
+
+        return r_long_err + l_s_err;
     };
 
     auto get_params = [L,e,me=1.0-e,num=e-e_s,l2num=std::log2(e-e_s)](long double z, long double q) {
-        auto [li, li_part, dli, dli_part, l_s_est] = polylog_and_partial(z, q, L);
+        auto [li, li_part, dli, dli_part] = polylog_and_partial(z, q, L);
         long double li_zm = dli * q;
         long double mean = li_zm / li;
 
@@ -130,7 +131,9 @@ static LogGapScores fit_log_gap_scores(long double e_s, long double e_i, long do
         long double b = std::log2(q);
         assert(b <= 0.0);
 
-        return std::make_tuple(O, a, b, l2p_i, mean);
+        long double r_long_est = dli_part / dli;
+
+        return std::make_tuple(O, a, b, l2p_i, mean, r_long_est);
     };
 
     // the power law and the geometric factor decay at the same rate per base, z / k and
@@ -139,46 +142,30 @@ static LogGapScores fit_log_gap_scores(long double e_s, long double e_i, long do
 
     constexpr long double etol = std::numeric_limits<long double>::epsilon();
 
-    auto [q, err, _, __] = brent_minimize(
-        [&](long double q) { return get_error(get_z(q), q).second; },
+    auto [q, err, q_min, q_max] = brent_minimize(
+        [&](long double q) { return get_error(get_z(q), q); },
         0.0L, 1.0L, etol
     );
 
     long double z = get_z(q);
+    assert(z > 0.0);
 
-    auto print_fit = [&](bool init = false) {
-        assert(q > 0.0);
-        assert(q < 1.0);
-        assert(z > 0.0);
+    auto [O, a, b, l2p_i, mean, r_long_est] = get_params(z, q);
 
-        std::cerr << (!init ? "Fit: " : "Init: ") << "z: " << z << " ";
-        std::cerr << "log2q: " << std::log2(q) << " ";
-        std::cerr << "r: " << r_long
-                // << " r_est: " << r_long_est
-                << " "
-                << "L: " << L
-                //   << " L_est: " << l_s_est
-                << "\t"
-                //   << "z_err: " << z_err
-                //   << " q_err: " << q_err
-                //   << " "
-                //   << "r_err: " << r_err
-                //   << " l_err: " << l_err
-                //   << " "
+    if (verbose) {
+        long double l_s_est = z / -std::log(q);
+
+        std::cerr <<  "Fit:\tz: " << z << " "
+                  << "q: " << q << " ("
+                 << q_min << "," << q_max << ") "
+                   << "r: " << r_long_est << " (vs. " << r_long << ") "
+                << "L_est: " << l_s_est << " (vs. " << l_s << ")\t"
                 << "err: " << err << "\t"
                 << "etol: " << etol
                 << std::endl;
-    };
+    }
 
-    if (verbose)
-        print_fit(true);
 
-    long double O;
-    long double a;
-    long double b;
-    long double mean;
-    long double l2p_i;
-    std::tie(O, a, b, l2p_i, mean) = get_params(z, q);
     long double lp_i = l2p_i * M_LN2;
 
     long double lp_i_c = log1mexp(lp_i);
