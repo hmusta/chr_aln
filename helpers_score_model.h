@@ -221,17 +221,17 @@ inline std::ostream& operator<<(std::ostream& out, const ScoreModel &model) {
         << "\nScores"
         << "\t\tM: " << model.match_s / model.inv_div_factor
         << "\tX: " << model.mismatch_s / model.inv_div_factor
-        << "\tO1: " << model.gap_open_s / model.inv_div_factor
-        << ",E1: " << model.gap_ext_s / model.inv_div_factor
-        << "\tO2: " << model.gap_open2_s / model.inv_div_factor
-        << ",E2: " << model.gap_ext2_s / model.inv_div_factor
-        << "\tIO: " << model.inv_open_s / model.inv_div_factor
-        << ",IE: " << static_cast<double>(model.inv_ext_s) / model.inv_div_factor
+        << "\tO1,E1: " << model.gap_open_s / model.inv_div_factor
+            << "," << model.gap_ext_s / model.inv_div_factor
+        << "\tO2,E2: " << model.gap_open2_s / model.inv_div_factor
+            << "," << model.gap_ext2_s / model.inv_div_factor
+        << "\tIO,IE: " << model.inv_open_s / model.inv_div_factor
+            << "," << static_cast<double>(model.inv_ext_s) / model.inv_div_factor
         << "\nPenalties"
         << "\tM: " << 0 << "\tX: " << model.mismatch_p
-        << "\tO1: " << model.gap_open_p << ",E1: " << model.gap_ext_p
-        << "\tO2: " << model.gap_open2_p << ",E2: " << model.gap_ext2_p
-        << "\tIO: " << model.inv_open_p << ",IE: " << model.inv_ext_p
+        << "\tO1,E1: " << model.gap_open_p << "," << model.gap_ext_p
+        << "\tO2,E2: " << model.gap_open2_p << "," << model.gap_ext2_p
+        << "\tIO,IE: " << model.inv_open_p << "," << model.inv_ext_p
         << "\n\t\tMaxPenaltyJump: " << model.max_pen
         << "\tGapModelSwitchLen: " << model.gap_switch
         << "\tGapModelSwitchPen: " << model.penalty_diff;

@@ -98,6 +98,11 @@ static LogGapScores fit_log_gap_scores(long double e_s, long double e_i, long do
     long double r_long = 1.0 - r_short;
     long double l_s = L;
 
+    // the power law and the geometric factor decay at the same rate per base, z / k and
+    // -ln(q), at k = l_s
+    auto get_z = [&](long double q) { return -l_s * std::log(q); };
+    auto est_l_s = [](long double z, long double q) { return z / -std::log(q); };
+
     auto get_error = [&](long double z, long double q) {
         auto [li, li_part, dli, dli_part] = polylog_and_partial(z, q, L);
 
@@ -108,13 +113,14 @@ static LogGapScores fit_log_gap_scores(long double e_s, long double e_i, long do
         long double r_long_err = r_long_est - r_long;
         r_long_err = r_long_err * r_long_err;
 
-        long double l_s_err = l_s + z / std::log(q);
+        long double l_s_est = est_l_s(z, q);
+        long double l_s_err = l_s - l_s_est;
         l_s_err = l_s_err * l_s_err;
 
         return r_long_err + l_s_err;
     };
 
-    auto get_params = [L,e,me=1.0-e,num=e-e_s,l2num=std::log2(e-e_s)](long double z, long double q) {
+    auto get_params = [L,e,me=1.0-e,num=e-e_s,l2num=std::log2(e-e_s),est_l_s](long double z, long double q) {
         auto [li, li_part, dli, dli_part] = polylog_and_partial(z, q, L);
         long double li_zm = dli * q;
         long double mean = li_zm / li;
@@ -132,13 +138,10 @@ static LogGapScores fit_log_gap_scores(long double e_s, long double e_i, long do
         assert(b <= 0.0);
 
         long double r_long_est = dli_part / dli;
+        long double l_s_est = est_l_s(z, q);
 
-        return std::make_tuple(O, a, b, l2p_i, mean, r_long_est);
+        return std::make_tuple(O, a, b, l2p_i, mean, r_long_est, l_s_est);
     };
-
-    // the power law and the geometric factor decay at the same rate per base, z / k and
-    // -ln(q), at k = l_s
-    auto get_z = [&](long double q) { return -l_s * std::log(q); };
 
     constexpr long double etol = std::numeric_limits<long double>::epsilon();
 
@@ -150,11 +153,9 @@ static LogGapScores fit_log_gap_scores(long double e_s, long double e_i, long do
     long double z = get_z(q);
     assert(z > 0.0);
 
-    auto [O, a, b, l2p_i, mean, r_long_est] = get_params(z, q);
+    auto [O, a, b, l2p_i, mean, r_long_est, l_s_est] = get_params(z, q);
 
     if (verbose) {
-        long double l_s_est = z / -std::log(q);
-
         std::cerr <<  "Fit:\tz: " << z << " "
                   << "q: " << q << " ("
                  << q_min << "," << q_max << ") "
