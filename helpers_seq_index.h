@@ -2,7 +2,9 @@
 
 #include "helpers_seq_enc.h"
 
+#include <iostream>
 #include <limits>
+#include <string>
 
 struct SeqIndex {
     SeqIndex(const std::string &s, bool verbose = false) : seq(s) {
