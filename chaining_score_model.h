@@ -110,6 +110,10 @@ struct ChainScoreModel {
     long double lxstar = 0.0;
     long double mk = 0.0;
     long double xk = 0.0;
+    long double b = 0.0;
+    long double mp = 0.0;
+    long double mbp = 0.0;
+    long double xp = 0.0;
 
     // A penalty is mk for each base that it is for, less twice the score. With that
     // alone, an anchor of which the bases add more to the entropy than expected has a

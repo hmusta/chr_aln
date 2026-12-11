@@ -247,6 +247,7 @@ static const std::vector<std::vector<long double>> kernels_kmer = []() {
         for (kmer_t kmer = 0; kmer < kernels[k].size(); ++kmer) {
             assert(kernels[k][kmer] >= 0.0);
             assert(kernels[k][kmer] <= 1.0);
+            assert(!l2probs_kmer[k][kmer].second || kernels[k][kmer] * alph_size >= 1.0);
         }
     }
     #endif

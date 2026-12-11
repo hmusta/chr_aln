@@ -240,6 +240,10 @@ ChainScoreModel::ChainScoreModel(const ScoreModel &score_model,
         x(score_model.X),
         mk(score_model.Mk),
         xk(score_model.Xk),
+        b(mk + std::log2(alph_size)),
+        mp((b - m) * 2),
+        mbp(std::log2(static_cast<long double>(alph_size)) * 2),
+        xp((b - xk) * 2),
         max_gap(mx_gap),
         inv_ext_s(0),
         min_len(min_seed_len) {
@@ -248,6 +252,10 @@ ChainScoreModel::ChainScoreModel(const ScoreModel &score_model,
     assert(xk < 0);
     assert(mk > m);
     assert(mk > xk);
+    assert(b >= 0);
+    assert(mp >= 0);
+    assert(mbp >= 0);
+    assert(xp >= 0);
 
     std::tie(est_mismatches, c2) = generate_mismatch_scores(score_model, min_seed_len, verbose);
     assert(c2 >= 0.0L);
@@ -309,7 +317,7 @@ ChainPenalty ChainScoreModel::get_match_penalty(const SeqIndex &idx, std::string
     if (seq.empty())
         return 0;
 
-    long double p = ((mk - m) * seq.size() + idx.get_l2prob(seq)) * 2;
+    long double p = mp * seq.size() + idx.get_l2prob(seq) * 2;
     assert(p >= 0);
     return p;
 }
@@ -324,13 +332,14 @@ ChainPenalty ChainScoreModel::get_mismatch_penalty(SOffset len) const {
         return 0;
 
     long double est_nmm = get_mismatch_estimate(len - 1) + 1;
-    long double p = ((mk - xk) * est_nmm) * 2;
+    long double est_nm = static_cast<long double>(len) - est_nmm;
+    long double p = xp * est_nmm + est_nm * mbp;
     assert(p >= 0);
     return p;
 }
 
 ChainPenalty ChainScoreModel::get_mismatch_penalty_slope() const {
-    return (mk - xk) * c2 * 2;
+    return xp * c2 * 2;
 }
 
 ChainPenalty ChainScoreModel::get_gap_penalty(const SeqIndex &target_idx,
@@ -346,7 +355,7 @@ ChainPenalty ChainScoreModel::get_gap_penalty(const SeqIndex &target_idx,
 }
 
 ChainPenalty ChainScoreModel::get_gap_penalty(SOffset gap_edits) const {
-    ChainPenalty gp = mk * gap_edits - get_gap_score(gap_edits) * 2;
+    ChainPenalty gp = b * gap_edits - get_gap_score(gap_edits) * 2;
     assert(gap_edits == 0 || gp > 0);
 
     return gp;
@@ -357,7 +366,7 @@ ChainPenalty ChainScoreModel::get_gap_penalty_base() const {
 }
 
 ChainPenalty ChainScoreModel::get_gap_penalty_slope() const {
-    return mk + c1 * 2;
+    return b + c1 * 2;
 }
 
 ChainPenalty ChainScoreModel::get_inv_penalty(Offset inv_len, bool open) const {
