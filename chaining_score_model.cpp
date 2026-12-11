@@ -116,6 +116,7 @@ std::pair<std::vector<double>, double> generate_mismatch_scores(const ScoreModel
 
     double c2 = (sub_rate_c - xstar) / ((1.0L - xstar) * min_len - xstar);
     assert(c2 >= 0.0L);
+    assert(c2 <= 1.0L);
 
     if (print)
         std::cerr << "c2: " << c2 << std::endl;
