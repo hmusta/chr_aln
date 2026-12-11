@@ -243,17 +243,19 @@ inline void call_kmer_l2kernels(std::string_view str,
     size_t prev_k = 0;
 
     for (size_t i = 0; i < str.size(); ++i) {
-        size_t cur_k = std::min(i + 1, k);
-        if (cur_k < k)
-            kmer_mask = ((kmer_mask + 1) << bits_per_char) - 1;
-
         kmer_t prev_kmer = kmer;
-        kmer = shift_kmer(kmer, kmer_mask, str[i]);
-
         assert(prev_kmer < kernels_kmer[prev_k].size());
         long double l2kernel = std::log2(kernels_kmer[prev_k][prev_kmer]);
         assert(std::isfinite(l2kernel));
+
+        // the k-mer gets longer until it has k bases
+        if (i < k) {
+            kmer_mask = ((kmer_mask + 1) << bits_per_char) - 1;
+            prev_k = i + 1;
+        }
+
+        kmer = shift_kmer(prev_kmer, kmer_mask, str[i]);
+
         callback(kmer, l2kernel);
-        prev_k = cur_k;
     }
 }
