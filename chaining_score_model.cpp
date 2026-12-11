@@ -178,15 +178,20 @@ static LogGapScores fit_log_gap_scores(long double e_s, long double e_i, long do
     const long double Xk = X + SeqIndex::get_mismatch_score();
 
     if (verbose) {
-        std::cout << "P(I) = " << std::exp2(l2p_i) << " 1-P(I) = " << std::exp2(l2p_i_c) << " E[L]: " << mean
-                << "\nraw"
-                << "\tM = " << M
-                << "\tX = " << X
-                << "\tE[-log2(k)] = " << SeqIndex::get_match_score()
+        std::cout << "P(I) = " << std::exp2(l2p_i) << " 1-P(I) = " << std::exp2(l2p_i_c)
+                  << " E[L]: " << mean
+                  << "\tE[-log2(k)] = " << SeqIndex::get_match_score()
                 << "\tE[-log2(1-k)] = " << SeqIndex::get_mismatch_score()
-                << "\tM1 = " << Mk
-                << "\tX1 = " << Xk
-                << "\tO = " << O << "\tE_1(log term) = " << a << "\tE_2(lin term) = " << b
+                << "\nraw"
+                    << "\tM = " << M
+                    << "\tX = " << X
+                    << "\tMk = " << Mk
+                    << "\tXk = " << Xk
+                    << "\tO = " << O << "\tE_1(log term) = " << a << "\tE_2(lin term) = " << b
+                << "\nscaled"
+                    << "\tMk = " << Mk / Mk
+                    << "\tXk = " << Xk / Mk
+                    << "\tO = " << O / Mk << "\tE_1(log term) = " << a / Mk << "\tE_2(lin term) = " << b / Mk
                 << std::endl;
     }
 

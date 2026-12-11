@@ -44,14 +44,17 @@ int main(int argc, char** argv) {
         substitution_rate, mutation_rate_no_long, mutation_rate, long_indel_cutoff,
         k, max_gap, verbose
     );
-    std::cout << "\n" << chain_score_model << "\n";
-
-    ScoreModel score_model = chain_score_model.get_connection_score_model(
+    ChainScoreModel connection_score_model = chain_score_model.get_connection_score_model(
         substitution_rate, mutation_rate_no_long, mutation_rate, long_indel_cutoff,
         verbose
-    ).get_score_model();
+    );
+    ScoreModel score_model = connection_score_model.get_score_model();
+    std::cout << "\n";
 
-    std::cout << score_model << "\n" << std::endl;
+    std::cout << chain_score_model << "\n"
+              << connection_score_model << "\n"
+              << score_model << "\n"
+              << std::endl;
 
     if (argc <= 6) {
         std::cerr << "Usage: chr_aln REF.fa QRY.fa MUMMER.out NTHREADS CHECK_INVERSIONS CHAIN_OUT.out [CHAIN_QRY_RC] [ACCURATE_MODE]"
