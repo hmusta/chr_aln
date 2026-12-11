@@ -825,6 +825,93 @@ chain_inverted_ranges(const SeqIndex &target_idx,
         });
     };
 
+    // The uncovered sums have less for each base of the target that an inverted anchor
+    // has, wherever that anchor is in the query. An inversion between two forward
+    // anchors only has inverted anchors with bases of the query between the two, and
+    // most inverted anchors that are between them in the target are not there.
+    //
+    // So the query is cut into blocks, of twice a power of two bases each, that begin
+    // every half of that. For each block, there are the runs of bases of the target
+    // that the inverted anchors with a base in the block have, each with what the
+    // bases of the runs before it are less by in the uncovered sum than in the one for
+    // unanchored bases. That is what they are less by in the free sum too, since all
+    // of them are in an anchor. first and last are the anchors that the run begins and
+    // ends with.
+    //
+    // The bases of the query between two forward anchors are all in the block that
+    // begins at or before the first of them, of the first level of which half a block
+    // has as many bases or more. The inverted anchors of that block are the ones
+    // between the two and some more, so what the target has between them with only
+    // these is still not more than what an inversion between them has
+    struct SavedRun {
+        SOffset begin;
+        uint32_t first;
+        uint32_t last;
+        ChainPenalty before;
+    };
+
+    struct SavedLevel {
+        std::vector<size_t> begins;
+        std::vector<SavedRun> runs;
+    };
+
+    const size_t min_saved_bits = 14;
+    std::vector<SavedLevel> saved_levels;
+    auto get_saved_at = [](const Bound &bound) { return bound.all - bound.free; };
+    for (size_t bits = min_saved_bits; !saved_levels.size() || (static_cast<SOffset>(1) << (bits - 1)) < query_len;
+            ++bits) {
+        const size_t num_blocks = (static_cast<size_t>(query_len) >> bits) + 1;
+        std::vector<std::pair<uint32_t, uint32_t>> block_anchors;
+        for (uint32_t x = 0; x < num_inv; ++x) {
+            const size_t last_block = static_cast<size_t>(inv[x].qend - 1) >> bits;
+            for (size_t block = std::max<size_t>(static_cast<size_t>(inv[x].qbegin) >> bits, 1) - 1;
+                    block <= last_block && block < num_blocks; ++block) {
+                block_anchors.emplace_back(block, x);
+            }
+        }
+
+        std::sort(block_anchors.begin(), block_anchors.end(), [&](const auto &a, const auto &b) {
+            return std::make_tuple(a.first, inv[a.second].rbegin, a.second)
+                    < std::make_tuple(b.first, inv[b.second].rbegin, b.second);
+        });
+
+        SavedLevel &level = saved_levels.emplace_back();
+        level.begins.reserve(num_blocks + 1);
+        auto it = block_anchors.begin();
+        for (size_t block = 0; block < num_blocks; ++block) {
+            level.begins.emplace_back(level.runs.size());
+            ChainPenalty saved = 0;
+            while (it != block_anchors.end() && it->first == block) {
+                SavedRun run{ inv[it->second].rbegin, it->second, it->second, saved };
+                for (; it != block_anchors.end() && it->first == block
+                        && inv[it->second].rbegin <= inv[run.last].rend; ++it) {
+                    if (inv[it->second].rend > inv[run.last].rend)
+                        run.last = it->second;
+                }
+
+                saved += get_saved_at(inv_bounds[run.last].t_end) - get_saved_at(inv_bounds[run.first].t_begin);
+                level.runs.emplace_back(run);
+            }
+        }
+
+        level.begins.emplace_back(level.runs.size());
+        assert(it == block_anchors.end());
+    }
+
+    // what the bases of the target before the position t are less by with the inverted
+    // anchors of a block, where saved_at is get_saved_at() for t
+    auto get_saved = [&](const SavedLevel &level, size_t block, SOffset t, ChainPenalty saved_at) -> ChainPenalty {
+        const auto begin = level.runs.begin() + level.begins[block];
+        const auto end = level.runs.begin() + level.begins[block + 1];
+        auto run = std::partition_point(begin, end, [&](const SavedRun &run) { return run.begin < t; });
+        if (run == begin)
+            return 0;
+
+        --run;
+        return run->before - get_saved_at(inv_bounds[run->first].t_begin)
+                + (t < inv[run->last].rend ? saved_at : get_saved_at(inv_bounds[run->last].t_end));
+    };
+
     // What a step from the forward anchor a to the forward anchor b has at least, and
     // what an inversion between the two has at least on top of opening it: the bases
     // of the target and of the query between them, which are unanchored in a step, and
@@ -843,6 +930,30 @@ chain_inverted_ranges(const SeqIndex &target_idx,
                             + get_min_between(from.q_end.all, to.q_begin.all) + min_excess,
                         get_min_between(from.t_end.uncovered, to.t_begin.uncovered)
                             + get_min_between(from.q_end.uncovered, to.q_begin.uncovered) + min_excess };
+    };
+
+    // The same for an inversion between two forward anchors, with only the inverted
+    // anchors of the block that has the bases of the query between the two, see
+    // SavedLevel. It is not less than what get_min_step() gives, and takes two searches
+    auto get_min_inversion = [&](size_t a, size_t b) -> ChainPenalty {
+        const AnchorBounds &from = fwd_bounds[a];
+        const AnchorBounds &to = fwd_bounds[b];
+        const SOffset num_t = fwd[b].rbegin - fwd[a].rend;
+        const SOffset num_q = fwd[b].qbegin - fwd[a].qend;
+        ChainPenalty min_target = get_min_between(from.t_end.uncovered, to.t_begin.uncovered);
+        if (num_t > 0 && num_q > 0) {
+            const size_t bits = std::max<size_t>(std::bit_width(static_cast<size_t>(num_q - 1)), min_saved_bits);
+            assert(bits - min_saved_bits < saved_levels.size());
+            const SavedLevel &level = saved_levels[bits - min_saved_bits];
+            const size_t block = static_cast<size_t>(fwd[a].qend) >> bits;
+            const ChainPenalty saved = get_saved(level, block, fwd[b].rbegin, get_saved_at(to.t_begin))
+                                        - get_saved(level, block, fwd[a].rend, get_saved_at(from.t_end));
+            assert(to.t_begin.all - from.t_end.all - saved >= min_target - slack);
+            min_target = std::max(min_target, to.t_begin.all - from.t_end.all - saved);
+        }
+
+        return min_target + get_min_between(from.q_end.uncovered, to.q_begin.uncovered)
+                + get_min_excess(std::max<SOffset>(num_t, 0), std::max<SOffset>(num_q, 0));
     };
 
     // No chain with inversions has more than the best chain without them has, so a
@@ -918,12 +1029,14 @@ chain_inverted_ranges(const SeqIndex &target_idx,
                     }
                 }
 
-                const ChainPenalty inverted = min_to_end[b] + min_open_penalty + min_step.inverted
-                                                + get_fwd_penalty(b);
-                if (inverted <= best && fwd[f].rend < fwd[b].rbegin && fwd[f].qend < fwd[b].qbegin
-                        && has_inv_between(f, b)) {
-                    best = inverted;
-                    found = true;
+                const ChainPenalty min_after = min_to_end[b] + min_open_penalty + get_fwd_penalty(b);
+                if (min_after + min_step.inverted <= best && fwd[f].rend < fwd[b].rbegin
+                        && fwd[f].qend < fwd[b].qbegin) {
+                    const ChainPenalty inverted = min_after + get_min_inversion(f, b);
+                    if (inverted <= best && has_inv_between(f, b)) {
+                        best = inverted;
+                        found = true;
+                    }
                 }
             }
 
@@ -1989,10 +2102,12 @@ chain_inverted_ranges(const SeqIndex &target_idx,
                 if (min_after - value - slack >= get_limit())
                     return false;
 
-                if (inv_before[before] < num_inv_before
-                        && bests[before].penalty + min_open_penalty + get_min_step(before, f).inverted
-                            + next_penalty - slack < get_limit())
-                    prevs.emplace_back(before);
+                if (inv_before[before] < num_inv_before) {
+                    const ChainPenalty min_around = bests[before].penalty + min_open_penalty + next_penalty - slack;
+                    if (min_around + get_min_step(before, f).inverted < get_limit()
+                            && min_around + get_min_inversion(before, f) < get_limit())
+                        prevs.emplace_back(before);
+                }
 
                 return true;
             });
