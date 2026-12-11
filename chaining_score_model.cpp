@@ -246,6 +246,8 @@ ChainScoreModel::ChainScoreModel(const ScoreModel &score_model,
     assert(score_model.model_type == ScoreModel::ModelType::GAP_LOG);
     assert(mk > 0);
     assert(xk < 0);
+    assert(mk > m);
+    assert(mk > xk);
 
     std::tie(est_mismatches, c2) = generate_mismatch_scores(score_model, min_seed_len, verbose);
     assert(c2 >= 0.0L);
@@ -307,7 +309,7 @@ ChainPenalty ChainScoreModel::get_match_penalty(const SeqIndex &idx, std::string
     if (seq.empty())
         return 0;
 
-    long double p = ((mk - m) * seq.size() - idx.get_entropy(seq)) * 2;
+    long double p = ((mk - m) * seq.size() + idx.get_l2prob(seq)) * 2;
     assert(p >= 0);
     return p;
 }
