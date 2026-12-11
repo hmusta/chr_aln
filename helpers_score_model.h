@@ -50,6 +50,8 @@ struct ScoreModel {
 
     long double M = 0;
     long double X = 0;
+    long double Mk = 0;
+    long double Xk = 0;
     long double O = 0;
     long double a = 0;
     long double b = 0;

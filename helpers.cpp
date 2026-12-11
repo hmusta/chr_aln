@@ -172,26 +172,27 @@ ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L
     long double l2s_m1 = std::log2(static_cast<long double>(alph_size - 1));
 
     p = e;
-    M = l2p_i_c + std::log1p(-e_s) / M_LN2;
-    X = std::log2(e_s) - l2s_m1 + l2p_i_c;
 
-    long double me = SeqIndex::get_match_score();
-    long double xe = SeqIndex::get_mismatch_score();
+    M = l2p_i_c + std::log1p(-e_s) / M_LN2;
+    Mk = M + SeqIndex::get_match_score();
+
+    X = std::log2(e_s) - l2s_m1 + l2p_i_c;
+    Xk = X + SeqIndex::get_mismatch_score();
 
     if (verbose) {
         std::cout << "P(I) = " << std::exp2(l2p_i) << " 1-P(I) = " << std::exp2(l2p_i_c) << " E[L]: " << mean
                 << "\nraw"
                 << "\tM = " << M
                 << "\tX = " << X
-                << "\tM1 = " << M + me
-                << "\tX1 = " << X + xe
+                << "\tM1 = " << Mk
+                << "\tX1 = " << Xk
                 << "\tO = " << O << "\tE_1(log term) = " << a << "\tE_2(lin term) = " << b
                 << std::endl;
     }
 
-    assert(M + me > 0);
-    assert(X + xe < 0);
     assert(M > X);
+    assert(Mk > 0);
+    assert(Xk < 0);
     assert(O <= 0);
     assert(a <= 0);
     assert(b <= 0);
