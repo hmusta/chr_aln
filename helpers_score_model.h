@@ -217,9 +217,9 @@ struct ScoreModel {
 };
 
 inline std::ostream& operator<<(std::ostream& out, const ScoreModel &model) {
-    out << "Scores"
-        << "\tModel: " << model.get_model_str()
-        << "\tM: " << model.match_s / model.inv_div_factor
+    out << "Model: " << model.get_model_str()
+        << "\nScores"
+        << "\t\tM: " << model.match_s / model.inv_div_factor
         << "\tX: " << model.mismatch_s / model.inv_div_factor
         << "\tO1: " << model.gap_open_s / model.inv_div_factor
         << ",E1: " << model.gap_ext_s / model.inv_div_factor
@@ -228,7 +228,7 @@ inline std::ostream& operator<<(std::ostream& out, const ScoreModel &model) {
         << "\tIO: " << model.inv_open_s / model.inv_div_factor
         << ",IE: " << static_cast<double>(model.inv_ext_s) / model.inv_div_factor
         << "\nPenalties"
-        << "\tM: " << 0 << "\tMM: " << model.mismatch_p
+        << "\tM: " << 0 << "\tX: " << model.mismatch_p
         << "\tO1: " << model.gap_open_p << "\tE1: " << model.gap_ext_p
         << "\tO2: " << model.gap_open2_p << "\tE2: " << model.gap_ext2_p
         << "\tIO: " << model.inv_open_p << "\tIE: " << model.inv_ext_p

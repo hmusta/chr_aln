@@ -35,11 +35,21 @@ int main(int argc, char** argv) {
     // TODO: don't hard-code this!
     SOffset k = 31;
     SOffset max_gap = max_offset;
+    long double substitution_rate = 0.005;
+    long double mutation_rate_no_long = 0.007;
+    long double mutation_rate = 0.02;
+    Offset long_indel_cutoff = 26;
 
-    ChainScoreModel chain_score_model(0.005, 0.007, 0.02, 26, k, max_gap, verbose);
+    ChainScoreModel chain_score_model(
+        substitution_rate, mutation_rate_no_long, mutation_rate, long_indel_cutoff,
+        k, max_gap, verbose
+    );
     std::cout << "\n" << chain_score_model << "\n";
 
-    ScoreModel score_model = chain_score_model.get_connection_score_model(0.005, 0.007, 0.02, 26).get_score_model();
+    ScoreModel score_model = chain_score_model.get_connection_score_model(
+        substitution_rate, mutation_rate_no_long, mutation_rate, long_indel_cutoff
+    ).get_score_model();
+
     std::cout << score_model << "\n" << std::endl;
 
     if (argc <= 6) {
@@ -103,8 +113,6 @@ int main(int argc, char** argv) {
                   << "\tMax diag diff: " << max_diag_diff << "\tMax dist: " << max_dist
                   << std::endl;
     }
-
-    Offset long_indel_cutoff = 25;
 
     auto query_rc = reverse_complement(query);
     SeqIndex query_rc_idx(query_rc);
