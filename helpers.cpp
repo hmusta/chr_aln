@@ -169,14 +169,13 @@ ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L
 
     long double lp_i_c = log1mexp(lp_i);
     long double l2p_i_c = lp_i_c / M_LN2;
-    long double l2s_m1 = std::log2(static_cast<long double>(alph_size - 1));
 
     p = e;
 
     M = l2p_i_c + std::log1p(-e_s) / M_LN2;
     Mk = M + SeqIndex::get_match_score();
 
-    X = std::log2(e_s) - l2s_m1 + l2p_i_c;
+    X = l2p_i_c + std::log2(e_s);
     Xk = X + SeqIndex::get_mismatch_score();
 
     if (verbose) {

@@ -46,13 +46,11 @@ std::pair<std::vector<double>, double> generate_mismatch_scores(const ScoreModel
     long double x = score_model.X;
 
     // M = log2(1-s) + log2(1-P(I))
-    // X = log2(s) - log2(alph_size - 1) + log2(1-P(I))
-    // => s/(1-s) = exp2(X-M + log2(alph_size - 1)) =: x
+    // X = log2(s) + log2(1-P(I))
+    // => s/(1-s) = exp2(X-M) =: x
     // x = s/(1-s) => s = x/(1+x), 1-s = 1/(1+x)
 
-    long double l2alph_size_m1 = std::log2(static_cast<long double>(alph_size - 1));
-
-    long double l2s_odds = x - m + l2alph_size_m1;
+    long double l2s_odds = x - m;
     long double ls_odds = l2s_odds * M_LN2;
 
     long double lsub_rate_c = -logsumexp(ls_odds, 0.0L);
