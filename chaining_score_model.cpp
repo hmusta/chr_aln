@@ -240,9 +240,9 @@ ChainScoreModel::ChainScoreModel(const ScoreModel &score_model,
         x(score_model.X),
         mk(score_model.Mk),
         xk(score_model.Xk),
-        b(mk + std::log2(alph_size)),
+        b(mk + std::log2(static_cast<long double>(alph_size))),
         mp((b - m) * 2),
-        mbp(std::log2(static_cast<long double>(alph_size)) * 2),
+        mbp((b - mk) * 2),
         xp((b - xk) * 2),
         max_gap(mx_gap),
         inv_ext_s(0),
@@ -339,7 +339,8 @@ ChainPenalty ChainScoreModel::get_mismatch_penalty(SOffset len) const {
 }
 
 ChainPenalty ChainScoreModel::get_mismatch_penalty_slope() const {
-    return xp * c2 * 2;
+    // of each base past the end of the table, c2 are estimated to mismatch
+    return xp * c2 + mbp * (1 - c2);
 }
 
 ChainPenalty ChainScoreModel::get_gap_penalty(const SeqIndex &target_idx,

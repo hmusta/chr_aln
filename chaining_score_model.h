@@ -115,13 +115,6 @@ struct ChainScoreModel {
     long double mbp = 0.0;
     long double xp = 0.0;
 
-    // A penalty is mk for each base that it is for, less twice the score. With that
-    // alone, an anchor of which the bases add more to the entropy than expected has a
-    // negative penalty. So each base of the target and of the query has this on top:
-    // what a base adds to the entropy at most, less what is expected. Each of them is
-    // in one anchor, stretch or gap of a chain, so all chains of two sequences get the
-    // same on top, and no penalty is negative
-    long double base_p = 0.0;
     SOffset max_gap;
 
     ChainScore inv_ext_s;
@@ -137,16 +130,19 @@ inline std::ostream& operator<<(std::ostream &out, const ChainScoreModel &a) {
         << "x: " << a.x << "\t"
         << "mk: " << a.mk << "\t"
         << "xk: " << a.xk << "\t"
-        << "base_p: " << a.base_p << "\t"
         << "gopen: " << a.open << "\t"
         << "c1 (lin.): " << a.c1 << "\t"
         << "c2 (mm.): " << a.c2 << "\t"
         << "f: " << a.f << "\t"
         << "h (log.): " << a.h << "\t"
-        << "max gap: " << a.max_gap << "\t"
         << "inv_open_s: " << a.inv_open_s << "\t"
         << "inv_ext_s: " << a.inv_ext_s << "\t"
-        << "est. sub. rate: " << a.get_sub_rate_est();
+        << "mp: " << a.mp << "\t"
+        << "mbp: " << a.mbp << "\t"
+        << "xp: " << a.xp << "\t"
+        << "est. sub. rate: " << a.get_sub_rate_est() << "\t"
+        << "max gap: " << a.max_gap
+        << std::endl;
 
     return out;
 }
