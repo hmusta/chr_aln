@@ -97,7 +97,7 @@ struct ChainScoreModel {
         size_t base_bp = gap_switch < max_offset ? gap_switch : 1;
 
         // slope = -get_gap_score'(base_bp)
-        long double inv_slope = c1 + h * std::numbers::ln2_v<double> / base_bp;
+        long double inv_slope = c1 + h / (std::numbers::ln2_v<long double> * base_bp);
 
         // get y-intercept
         long double inv_open = -get_gap_score(base_bp) - inv_slope * base_bp;

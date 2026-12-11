@@ -133,7 +133,9 @@ static LogGapScores fit_log_gap_scores(long double e_s, long double e_i, long do
         return std::make_tuple(O, a, b, l2p_i, mean);
     };
 
-    auto get_z = [&](long double q) { return -l_s * std::log2(q); };
+    // the power law and the geometric factor decay at the same rate per base, z / k and
+    // -ln(q), at k = l_s
+    auto get_z = [&](long double q) { return -l_s * std::log(q); };
 
     constexpr long double etol = std::numeric_limits<long double>::epsilon();
 
