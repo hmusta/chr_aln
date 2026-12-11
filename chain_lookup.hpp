@@ -71,9 +71,9 @@ class ChainLookup {
                 const std::vector<Ranges> &anchors)
           : target_idx_(target_idx), query_idx_(query_idx), target_(target), query_(query),
             chain_score_model_(chain_score_model), anchors_(anchors),
-            has_lookups_(chain_score_model.h >= 0 && anchors.size() < MaxTree2D<ChainPenalty>::none),
             tree_same_(0), tree_low_(std::vector<uint32_t>()), tree_high_(std::vector<uint32_t>()) {
         assert(std::is_sorted(anchors.begin(), anchors.end()));
+        assert(anchors.size() < MaxTree2D<ChainPenalty>::none);
 
         // A stretch of len bases has a mismatch penalty of at least stretch_base +
         // stretch_slope * len, and of at least stretch_rate * len, and a gap of
@@ -91,8 +91,9 @@ class ChainLookup {
 
         gap_slope_ = chain_score_model.get_gap_penalty_slope();
         gap_base_ = chain_score_model.get_gap_penalty_base();
-        if (!has_lookups_)
-            return;
+
+        // no unanchored base has less than nothing
+        assert(chain_score_model.h >= 0 && gap_slope_ >= 0 && gap_base_ >= 0 && stretch_rate_ >= 0);
 
         const size_t size = anchors.size();
         places_.resize(size);
@@ -140,10 +141,6 @@ class ChainLookup {
         tree_low_ = MaxTree2D<ChainPenalty>(low_leaf_of_qend_rank);
         tree_high_ = MaxTree2D<ChainPenalty>(high_leaf_of_rend_rank);
     }
-
-    // Whether anchors can be looked up. If not, there are only the steps and their
-    // penalties
-    bool has_lookups() const { return has_lookups_; }
 
     // the step from the anchor a to the anchor b
     ChainStep get_step(const Ranges &a, const Ranges &b) const {
@@ -206,19 +203,17 @@ class ChainLookup {
     // gaps of one of its steps. Of the longer one of the two gaps of a step, the first
     // bases are the ones that are gapped, and all other bases of the two are in the
     // unanchored stretch, which has at least this per base
-    ChainPenalty get_min_stretch_rate() const { return has_min_penalties() ? stretch_rate_ : 0; }
+    ChainPenalty get_min_stretch_rate() const { return stretch_rate_; }
 
     // The bases that are gapped in a step are a run of bases of the target or of the
     // query. The gap has at least get_min_run_base() plus get_min_run_rate() per base of
-    // the run. If a gap can have less than gap_base and gap_slope per base give it, both
-    // are nothing
-    ChainPenalty get_min_run_base() const { return has_min_penalties() ? gap_base_ : 0; }
-    ChainPenalty get_min_run_rate() const { return has_min_penalties() ? gap_slope_ : 0; }
+    // the run
+    ChainPenalty get_min_run_base() const { return gap_base_; }
+    ChainPenalty get_min_run_rate() const { return gap_slope_; }
 
     // The least penalty of a chain up to the anchor i is penalty, or it starts from
     // that, so the anchors after it can look it up
     void add(size_t i, ChainPenalty penalty) {
-        assert(has_lookups_);
         assert(!is_added(i));
         assert(penalty < std::numeric_limits<ChainPenalty>::infinity());
         const Place &place = places_[i];
@@ -258,7 +253,6 @@ class ChainLookup {
     // lookup works with, one for each thread that looks up
     template <typename TryAnchor>
     void for_each_before(size_t i, TreeRanges &tree_ranges, const TryAnchor &try_anchor) const {
-        assert(has_lookups_);
         const Place &place = places_[i];
         for_each_before(anchors_[i], i, place.diag, place.diag_begin, place.diag_end, tree_ranges, try_anchor);
     }
@@ -268,7 +262,6 @@ class ChainLookup {
     // end after it in the target are left out
     template <typename TryAnchor>
     void for_each_before(const Ranges &to, TreeRanges &tree_ranges, const TryAnchor &try_anchor) const {
-        assert(has_lookups_);
         const size_t end = std::partition_point(anchors_.begin(), anchors_.end(), [&](const Ranges &anchor) {
             return anchor.rend <= to.rend;
         }) - anchors_.begin();
@@ -354,19 +347,12 @@ class ChainLookup {
         size_t qend_rank = 0;
     };
 
-    // whether an unanchored base has more than nothing: a gap has at least gap_base and
-    // gap_slope per base, and a stretch at least stretch_rate per base
-    bool has_min_penalties() const {
-        return chain_score_model_.h >= 0 && gap_slope_ >= 0 && gap_base_ >= 0 && stretch_rate_ >= 0;
-    }
-
     const SeqIndex &target_idx_;
     const SeqIndex &query_idx_;
     std::string_view target_;
     std::string_view query_;
     const ChainScoreModel &chain_score_model_;
     const std::vector<Ranges> &anchors_;
-    bool has_lookups_;
 
     ChainPenalty stretch_slope_ = 0;
     ChainPenalty stretch_base_ = 0;

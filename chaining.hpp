@@ -16,15 +16,12 @@
 #include <cassert>
 #include <cstddef>
 
-// How chain_forward_ranges() finds its chain. All of them have passes with a bound on the
+// How chain_forward_ranges() finds its chain. Both have passes with a bound on the
 // penalty of the chain, which is raised until the chain is within it. LOOKUPS is the one
-// to use. The other two are the published methods, kept to compare against: BOUNDS has
-// the passes of the paper, which LOOKUPS is checked against, and CHAINX the ones of
-// ChainX before that paper, which leave out an anchor before another one if the two
-// begin more bases apart in the target than the bound. That can only miss the best chain
-// if a chain can have less penalty than the target has bases, which none can with the
-// penalties here, so all three give the chain with the least penalty.
-enum class ForwardChaining { LOOKUPS, BOUNDS, CHAINX };
+// to use. BOUNDS is the published method, kept to compare against: it has the passes of
+// the paper, which LOOKUPS is checked against. Both give the chain with the least
+// penalty.
+enum class ForwardChaining { LOOKUPS, BOUNDS };
 
 // The chain of the forward anchors of ranges with the least penalty, and that penalty,
 // negated, as its score. first_bound is the bound that the passes start with. If it is

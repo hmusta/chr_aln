@@ -47,10 +47,13 @@ struct TwoPieceAffine {
  *
  * The input model assigns, per alignment column and in bits,
  *   match:              M = log2((1 - P_I) * (1 - lambda))
- *   mismatch:           X = log2((1 - P_I) * lambda / 3)
+ *   mismatch:           X = log2((1 - P_I) * lambda)
  *   indel of length k:  O + E1 * log2(k) + E2 * k
- * so that 2^M + 3 * 2^X + sum_k 2^(O + E1 * log2(k) + E2 * k) = 1, with E1 <= 0 the
+ * so that 2^M + 2^X + sum_k 2^(O + E1 * log2(k) + E2 * k) = 1, with E1 <= 0 the
  * (negated) power-law exponent and E2 < 0 the log2 of the exponential cutoff.
+ *
+ * A column's score is its log-odds against the background: h + M for a match and
+ * h_x + X for a mismatch, so a mismatch costs (h + M) - (h_x + X) bits more than a match.
  *
  * Each candidate (x, o1, e1, o2, e2) together with a scale sigma (penalty units per bit)
  * implies a distribution over the same column events, in which gap lengths follow a
@@ -71,14 +74,15 @@ struct TwoPieceAffine {
  *    log-odds (which is just below e2), so gap_ext2_s = (match_s - e2) / 2 = -1.
  *    This needs e2 >= 3; e2 = 1 and e2 = 2 only admit gap_ext2_s = 0.
  *
+ * @param h                background cost of a matching base in bits; half the match
+ *                         log-odds h + M is charged per gap base when converting to
+ *                         match = 0 penalties
+ * @param h_x              background cost of a mismatching base in bits
  * @param e2               extension penalty of the long-gap piece; fixes the scale and
  *                         hence the magnitude of all penalties (WFA cost grows with it);
  *                         must be at least 3 if integer_scores is set
  * @param allow_two_piece  if false, only one-piece models (e1 == e2) are considered
  * @param integer_scores   restrict to penalties reachable from integer scores (see above)
- * @param h                background cost of one base in bits (2 for uniform DNA); half
- *                         the match log-odds h + M is charged per gap base when
- *                         converting to match = 0 penalties
  * @param max_len          cap on the gap lengths summed over
  */
 inline TwoPieceAffine fit_two_piece_affine(double M,
@@ -86,10 +90,11 @@ inline TwoPieceAffine fit_two_piece_affine(double M,
                                            double O,
                                            double E1,
                                            double E2,
+                                           double h,
+                                           double h_x,
                                            int e2 = 1,
                                            bool allow_two_piece = true,
                                            bool integer_scores = false,
-                                           double h = 2.0,
                                            size_t max_len = size_t(1) << 22) {
     if (!(E2 < 0.0) || E1 > 0.0 || e2 < 1)
         throw std::invalid_argument("fit_two_piece_affine: need E2 < 0, E1 <= 0, e2 >= 1");
@@ -107,7 +112,7 @@ inline TwoPieceAffine fit_two_piece_affine(double M,
 
     // true distribution over column events, renormalised to guard against rounding
     double pi_m = std::exp2(M);
-    double pi_x = 3.0 * std::exp2(X);
+    double pi_x = std::exp2(X);
     std::vector<double> pk(K + 1, 0.0);
     double total = pi_m + pi_x;
     for (size_t k = 1; k <= K; ++k) {
@@ -169,7 +174,7 @@ inline TwoPieceAffine fit_two_piece_affine(double M,
     const double o2_real = tangent_open(m2);
     const double e1_real = tangent_ext(m1);
     const double e2_real = tangent_ext(m2);
-    const double x_real = M - X;
+    const double x_real = (h + M) - (h_x + X);
     if (!(e2_real > 0.0))
         throw std::invalid_argument("fit_two_piece_affine: need a positive gap extension "
                                     "penalty, i.e. -E2 + (h + M) / 2 > 0");
@@ -182,6 +187,9 @@ inline TwoPieceAffine fit_two_piece_affine(double M,
     // sum to w, while w in turn fixes half_a = (h + log2((1 - w) * (1 - lambda))) / 2.
     // In terms of t = e2 / sigma - half_a > 0, the gap mass falls and w rises with t, so
     // there is exactly one consistent solution.
+    // A mismatch penalty of x at scale sigma is the difference of the two log-odds,
+    // h - h_x + log2((1 - lambda) / lambda), so lambda = odds / (odds + 2^(x / sigma))
+    const double mismatch_odds = std::exp2(h - h_x);
     struct Implied {
         double lambda;
         double w;
@@ -190,7 +198,7 @@ inline TwoPieceAffine fit_two_piece_affine(double M,
     };
     const auto implied = [&](int x, int o1, int e1, int o2, double sigma, Implied& out) {
         out.kappa = e1 == e2 ? 0 : std::min(K, static_cast<size_t>((o2 - o1) / (e1 - e2)));
-        out.lambda = 3.0 / (3.0 + std::exp2(x / sigma));
+        out.lambda = mismatch_odds / (mismatch_odds + std::exp2(x / sigma));
         const double kd = static_cast<double>(out.kappa);
         const double a1 = std::exp2(-o1 / sigma);
         const double a2 = std::exp2(-o2 / sigma);

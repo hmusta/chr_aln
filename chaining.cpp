@@ -32,7 +32,7 @@
 // ones that overlap it. The bound starts from a guess and is multiplied until the chain
 // that is found is within it, which is then the best one. This is chain_within(). For
 // long sequences, the bound gets so high that the window has all anchors, so it is only
-// used if the lookups below cannot be.
+// kept as ForwardChaining::BOUNDS, to compare against.
 //
 // With chain_with_lookups(), the anchors before an anchor are instead looked up in the
 // order of the least that a chain through them can have, and once that is more than the
@@ -45,14 +45,6 @@
 // without anchors, which the best chain is always within: there is one pass, and what
 // it leaves out are the anchors that are worse to get to than no chain at all. A lower
 // bound leaves out a few more, but the pass that finds it takes longer than that saves.
-//
-// ChainX, which the paper starts from, had the same passes with another window: the
-// anchors that begin at most as many bases before an anchor in the target as the bound
-// is. An anchor that begins long before another one can end right before it, so that
-// can leave out the anchor of the best chain. It is kept as ForwardChaining::CHAINX, to
-// compare against. With the penalties here, each base of the target has a penalty of
-// more than one, so the bound that a chain is within is more than the length of the
-// target, and both windows have all anchors.
 //
 // In the paper, the anchors that overlap an anchor are looked up by their diagonals,
 // with one anchor at most per diagonal after anchors on one diagonal have been merged.
@@ -91,14 +83,15 @@ chain_forward_ranges(const SeqIndex &target_idx,
     // the steps between the anchors and their penalties, and the lookups
     ChainLookup lookup(target_idx, query_idx, target, query, chain_score_model, anchors);
 
-    // Neither the penalty of a gap nor that of a stretch gets less with more bases if
-    // none of what a gap has at least is negative, and if no stretch has less than a
-    // shorter one. Otherwise there is no window, and all anchors are tried
-    bool has_window = chain_score_model.get_gap_penalty_base() >= 0 && chain_score_model.get_gap_penalty_slope() >= 0
-                        && chain_score_model.h >= 0 && chain_score_model.get_mismatch_penalty_slope() >= 0;
-    for (size_t len = 1; has_window && len < chain_score_model.est_mismatches.size() + 2; ++len) {
-        has_window = chain_score_model.get_mismatch_penalty(len) >= chain_score_model.get_mismatch_penalty(len - 1);
+    // Neither the penalty of a gap nor that of a stretch gets less with more bases:
+    // nothing that a gap has is negative, see ChainLookup, and no stretch has less than
+    // a shorter one
+    assert(chain_score_model.get_mismatch_penalty_slope() >= 0);
+    #ifndef NDEBUG
+    for (size_t len = 1; len < chain_score_model.est_mismatches.size() + 2; ++len) {
+        assert(chain_score_model.get_mismatch_penalty(len) >= chain_score_model.get_mismatch_penalty(len - 1));
     }
+    #endif
 
     // No step from an anchor that ends dist bases before another one begins in the
     // target has a penalty of less than this. If the two overlap in the query, the gap
@@ -111,9 +104,6 @@ chain_forward_ranges(const SeqIndex &target_idx,
 
     // the most that two such anchors can be apart for a penalty of at most bound
     auto get_max_dist = [&](ChainPenalty bound) -> SOffset {
-        if (!has_window)
-            return target.size();
-
         SOffset begin = 0;
         SOffset end = target.size();
         while (begin < end) {
@@ -179,7 +169,7 @@ chain_forward_ranges(const SeqIndex &target_idx,
             return inf;
 
         const ChainPenalty penalty = lookup.get_penalty(step);
-        assert(!has_window || anchors[j].rend > anchors[i].rbegin
+        assert(anchors[j].rend > anchors[i].rbegin
                 || penalty >= get_min_penalty(anchors[i].rbegin - anchors[j].rend));
 
         const Best next{ bests[j].penalty + penalty, j };
@@ -197,17 +187,9 @@ chain_forward_ranges(const SeqIndex &target_idx,
     // each pass has its own progress bar, which shows at most 20 characters of this
     size_t num_passes = 0;
     auto get_pass_name = [&]() { return "Fwd chaining pass " + std::to_string(++num_passes); };
-    enum class Window { NONE, BY_END, BY_START };
-    auto chain_within = [&](ChainPenalty max_penalty, Window window) {
-        // By their ends, the anchors are the ones that a step from can be within the
-        // bound. By their starts, as in ChainX, the bound itself is taken as a number
-        // of bases
-        const SOffset max_dist = window == Window::BY_END ? get_max_dist(max_penalty)
-            : window == Window::BY_START ? static_cast<SOffset>(std::min<ChainPenalty>(max_penalty, target.size()))
-            : static_cast<SOffset>(target.size());
-        auto is_in_window = [&](size_t j, size_t i) {
-            return window != Window::BY_START || anchors[i].rbegin - anchors[j].rbegin <= max_dist;
-        };
+    auto chain_within = [&](ChainPenalty max_penalty, bool with_window) {
+        // the anchors that a step from can be within the bound
+        const SOffset max_dist = with_window ? get_max_dist(max_penalty) : static_cast<SOffset>(target.size());
 
         std::fill(bests.begin(), bests.end(), Best{ inf, npos });
         bests[0].penalty = 0;
@@ -218,8 +200,7 @@ chain_forward_ranges(const SeqIndex &target_idx,
             Best best{ inf, npos };
 
             // right after the start
-            if (is_in_window(0, i))
-                try_step(0, i, max_penalty, best);
+            try_step(0, i, max_penalty, best);
 
             // the anchors that end at most max_dist bases before this one begins in the
             // target, and the ones that end after that, which overlap it
@@ -229,15 +210,13 @@ chain_forward_ranges(const SeqIndex &target_idx,
                                                       }) - anchors.begin();
             if (i - first < min_parallel_steps || num_threads == 1) {
                 for (size_t j = first; j < i; ++j) {
-                    if (is_in_window(j, i))
-                        try_step(j, i, max_penalty, best);
+                    try_step(j, i, max_penalty, best);
                 }
             } else {
                 std::fill(thread_bests.begin(), thread_bests.end(), Best{ inf, npos });
                 #pragma omp parallel for num_threads(num_threads) schedule(static)
                 for (size_t j = first; j < i; ++j) {
-                    if (is_in_window(j, i))
-                        try_step(j, i, max_penalty, thread_bests[omp_get_thread_num()]);
+                    try_step(j, i, max_penalty, thread_bests[omp_get_thread_num()]);
                 }
 
                 for (const Best &thread_best : thread_bests) {
@@ -287,7 +266,7 @@ chain_forward_ranges(const SeqIndex &target_idx,
 
     // The passes with a bound that is raised until the chain is within it, which is
     // the best one then. The lookups start from the penalty of the chain without anchors
-    const bool with_lookups = lookup.has_lookups() && method == ForwardChaining::LOOKUPS;
+    const bool with_lookups = method == ForwardChaining::LOOKUPS;
     if (first_bound > 0) {
         bound = first_bound;
     } else if (with_lookups) {
@@ -302,37 +281,33 @@ chain_forward_ranges(const SeqIndex &target_idx,
         }
     };
 
-    if (method == ForwardChaining::CHAINX) {
-        chain_with_bounds([&](ChainPenalty max_penalty) { chain_within(max_penalty, Window::BY_START); });
-    } else if (with_lookups) {
+    if (with_lookups) {
         chain_with_bounds(chain_with_lookups);
     } else {
-        chain_with_bounds([&](ChainPenalty max_penalty) { chain_within(max_penalty, Window::BY_END); });
+        chain_with_bounds([&](ChainPenalty max_penalty) { chain_within(max_penalty, true); });
     }
 
     #ifndef NDEBUG
     // for few anchors, the passes with a bound and trying all anchors have to give the
     // same penalty as the lookups, and the lookups have to find the same for each anchor
     // that they kept as they do without a bound
-    if (size <= 2048 && method != ForwardChaining::CHAINX) {
+    if (size <= 2048) {
         const std::vector<Best> found = bests;
         auto is_same = [&]() {
             return std::abs(bests.back().penalty - found.back().penalty)
                     <= 1e-9L * std::max<ChainPenalty>(1, found.back().penalty);
         };
 
-        if (lookup.has_lookups()) {
-            chain_with_lookups(inf);
-            for (size_t i = 0; i < size; ++i) {
-                assert(bests[i].penalty < inf);
-                assert(found[i].penalty == inf
-                        || (found[i].penalty == bests[i].penalty && found[i].last == bests[i].last));
-            }
+        chain_with_lookups(inf);
+        for (size_t i = 0; i < size; ++i) {
+            assert(bests[i].penalty < inf);
+            assert(found[i].penalty == inf
+                    || (found[i].penalty == bests[i].penalty && found[i].last == bests[i].last));
         }
 
-        chain_with_bounds([&](ChainPenalty max_penalty) { chain_within(max_penalty, Window::BY_END); });
+        chain_with_bounds([&](ChainPenalty max_penalty) { chain_within(max_penalty, true); });
         assert(is_same());
-        chain_within(inf, Window::NONE);
+        chain_within(inf, false);
         assert(is_same());
         bests = found;
     }
@@ -1464,9 +1439,9 @@ chain_inverted_ranges(const SeqIndex &target_idx,
     // The forward anchor before an inversion with the first anchor first of which the
     // gap before ends at t in the target and at q in the query, for which the chain
     // up to there has the least penalty, if that is less than max_penalty. It is
-    // among the first num_final forward anchors, which are final. lookup_ranges is for
-    // the lookup, and is not shared between threads
-    auto get_before = [&](const Ranges &first, SOffset t, SOffset q, size_t num_final, ChainPenalty max_penalty,
+    // among the forward anchors that are final, which are the ones that were added to
+    // the lookup. lookup_ranges is for the lookup, and is not shared between threads
+    auto get_before = [&](const Ranges &first, SOffset t, SOffset q, ChainPenalty max_penalty,
                           ChainLookup::TreeRanges &lookup_ranges) {
         std::pair<ChainPenalty, size_t> before(inf, npos);
         auto try_prev = [&](size_t j, ChainPenalty min_penalty) {
@@ -1485,14 +1460,7 @@ chain_inverted_ranges(const SeqIndex &target_idx,
             return true;
         };
 
-        if (fwd_lookup.has_lookups()) {
-            fwd_lookup.for_each_before(Ranges(t, t, false, q, q, false), lookup_ranges, try_prev);
-        } else {
-            for (size_t j = 0; j < num_final; ++j) {
-                if (bests[j].penalty < inf)
-                    try_prev(j, 0);
-            }
-        }
+        fwd_lookup.for_each_before(Ranges(t, t, false, q, q, false), lookup_ranges, try_prev);
 
         return before;
     };
@@ -1609,13 +1577,13 @@ chain_inverted_ranges(const SeqIndex &target_idx,
                 } else if (!row.trim && !end_trim) {
                     // the same for all forward anchors after
                     if (anchor.before < 0)
-                        std::tie(anchor.before, anchor.prev) = get_before(first, t_in, q_in, f, inf, lookup_ranges);
+                        std::tie(anchor.before, anchor.prev) = get_before(first, t_in, q_in, inf, lookup_ranges);
 
                     penalty += anchor.before;
                     prev = anchor.prev;
                 } else {
                     const auto [before_penalty, before_prev]
-                        = get_before(first, t_in, q_in, f, get_limit() - penalty, lookup_ranges);
+                        = get_before(first, t_in, q_in, get_limit() - penalty, lookup_ranges);
                     penalty += before_penalty;
                     prev = before_prev;
                 }
@@ -1981,8 +1949,7 @@ chain_inverted_ranges(const SeqIndex &target_idx,
         const ChainPenalty penalty = bests[f].penalty;
         const AnchorBounds &bounds = fwd_bounds[f];
         assert(penalty < inf);
-        if (fwd_lookup.has_lookups())
-            fwd_lookup.add(f, penalty);
+        fwd_lookup.add(f, penalty);
 
         prev_tree.set(f, bounds.t_end.uncovered + bounds.q_end.uncovered - penalty);
         before_tree.set(qend_ranks[f], f, bounds.t_end.all + bounds.q_end.uncovered - penalty);
@@ -2029,14 +1996,7 @@ chain_inverted_ranges(const SeqIndex &target_idx,
             return true;
         };
 
-        if (fwd_lookup.has_lookups()) {
-            fwd_lookup.for_each_before(f, tree_ranges, try_step);
-        } else {
-            for (size_t before = 0; before < f; ++before) {
-                if (bests[before].penalty < inf)
-                    try_step(before, 0);
-            }
-        }
+        fwd_lookup.for_each_before(f, tree_ranges, try_step);
 
         assert(best.penalty < inf);
 

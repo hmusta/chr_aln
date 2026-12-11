@@ -136,10 +136,10 @@ inline std::ostream& operator<<(std::ostream &out, const ChainScoreModel &a) {
         << "f: " << a.f << "\t"
         << "h (log.): " << a.h << "\t"
         << "inv_open_s: " << a.inv_open_s << "\t"
-        << "inv_ext_s: " << a.inv_ext_s << "\t"
+        << "inv_ext_s: " << a.inv_ext_s << "\n"
         << "mp: " << a.mp << "\t"
         << "mbp: " << a.mbp << "\t"
-        << "xp: " << a.xp << "\t"
+        << "xp: " << a.xp << "\n"
         << "est. sub. rate: " << a.get_sub_rate_est() << "\t"
         << "max gap: " << a.max_gap
         << std::endl;

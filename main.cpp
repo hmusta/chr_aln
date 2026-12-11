@@ -31,6 +31,20 @@
 
 int main(int argc, char** argv) {
     bool verbose = true;
+
+    // TODO: don't hard-code this!
+    SOffset k = 31;
+    SOffset max_gap = max_offset;
+
+    ScoreModel score_model_log(0.005, 0.007, 0.02, 26, verbose);
+    std::cout << "\n";
+
+    ChainScoreModel chain_score_model(score_model_log, k, max_gap, verbose);
+    std::cout << "\n" << chain_score_model << "\n";
+
+    ScoreModel score_model = ScoreModel::get_model_from_gaplog(chain_score_model.get_connection_score_model(0.005, 0.007, 0.02, 26));
+    std::cout << score_model << "\n" << std::endl;
+
     if (argc <= 6) {
         std::cerr << "Usage: chr_aln REF.fa QRY.fa MUMMER.out NTHREADS CHECK_INVERSIONS CHAIN_OUT.out [CHAIN_QRY_RC] [ACCURATE_MODE]"
                   << std::endl;
@@ -62,10 +76,6 @@ int main(int argc, char** argv) {
     // ScoreModel score_model(0.005, 0.007, 0.02, 26);
 
     double exp_mismatch_frac_between_mum_bp = 0.01;
-    SOffset max_gap = max_offset;
-
-    // TODO: don't hard-code this!
-    SOffset k = 31;
 
     wfa::WFAligner::MemoryModel heuristics_model = wfa::WFAligner::MemoryLow;
     wfa::WFAligner::MemoryModel main_model = wfa::WFAligner::MemoryUltralow;
@@ -163,12 +173,8 @@ int main(int argc, char** argv) {
         throw std::runtime_error("Min. MUM length too short");
     }
 
-    ScoreModel score_model_log(0.005, 0.007, 0.02, 26, verbose);
-    ChainScoreModel chain_score_model(score_model_log, min_mum_length, max_gap, verbose);
-    std::cout << chain_score_model << "\n\n";
 
-    ScoreModel score_model = ScoreModel::get_model_from_gaplog(chain_score_model.get_connection_score_model(0.005, 0.007, 0.02, 26));
-    std::cout << score_model << "\n" << std::endl;
+
 
     // TODO: handle later
     assert(score_model.inv_ext_p == 0);
@@ -177,12 +183,7 @@ int main(int argc, char** argv) {
         throw std::runtime_error("Non-zero inversion extension not supported yet");
     }
 
-    ChainScoreModel local_chain_score_model = min_mum_length != k
-        ? ChainScoreModel(score_model_log, k, max_gap, verbose)
-        : chain_score_model;
-
-    if (min_mum_length != k)
-        std::cout << local_chain_score_model << "\n\n";
+    ChainScoreModel local_chain_score_model = chain_score_model;
 
     bool is_rc = false;
 

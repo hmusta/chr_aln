@@ -183,6 +183,8 @@ ScoreModel::ScoreModel(long double e_s, long double e_i, long double e, size_t L
                 << "\nraw"
                 << "\tM = " << M
                 << "\tX = " << X
+                << "\tE[-log2(k)] = " << SeqIndex::get_match_score()
+                << "\tE[-log2(1-k)] = " << SeqIndex::get_mismatch_score()
                 << "\tM1 = " << Mk
                 << "\tX1 = " << Xk
                 << "\tO = " << O << "\tE_1(log term) = " << a << "\tE_2(lin term) = " << b
@@ -201,7 +203,8 @@ ScoreModel ScoreModel::get_model_from_gaplog(const ScoreModel &a) {
     assert(a.model_type == ScoreModel::GAP_LOG);
     TwoPieceAffine fit = fit_two_piece_affine(
         a.M, a.X, a.O, a.a, a.b,
-        3, true, true, SeqIndex::get_match_score()
+        SeqIndex::get_match_score(), SeqIndex::get_mismatch_score(),
+        3, true, true
     );
 
     std::cerr << "Best fit: " << fit.kl << "\tis_one_piece: " << fit.is_one_piece() << std::endl;
