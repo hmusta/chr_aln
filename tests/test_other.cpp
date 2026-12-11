@@ -4,6 +4,7 @@
 #include "helpers.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -177,6 +178,45 @@ TEST(SequenceTest, HasLargeGapCountsNsPerSequence) {
     EXPECT_FALSE(has_large_gap(clean, clean, 10));
     EXPECT_TRUE(has_large_gap(gappy, clean, 10));
     EXPECT_TRUE(has_large_gap(clean, gappy, 10));
+}
+
+TEST(SequenceTest, NucleotideSetsOfIupacCharacters) {
+    EXPECT_EQ("A", n_sets['A']);
+    EXPECT_EQ("T", n_sets['U']);
+    EXPECT_EQ("AG", n_sets['R']);
+    EXPECT_EQ("CGT", n_sets['B']);
+    EXPECT_EQ("ACGT", n_sets['N']);
+    EXPECT_EQ(n_sets['R'], n_sets['r']);
+}
+
+TEST(SequenceTest, OtherCharactersHaveNoNucleotides) {
+    for (unsigned char c : { 'X', 'x', '-', '*', '\0', '\xFF' }) {
+        EXPECT_TRUE(n_sets[c].empty()) << "character " << static_cast<int>(c);
+    }
+}
+
+// the probability of a character is the sum over the nucleotides that it stands for
+TEST(SequenceTest, CharacterProbabilitiesAreSumsOverTheirNucleotides) {
+    EXPECT_EQ(alph_probs[0], n_probs['A']);
+    EXPECT_EQ(alph_probs[3], n_probs['U']);
+    EXPECT_EQ(alph_probs[0] + alph_probs[2], n_probs['R']);
+    EXPECT_EQ(alph_probs[1] + alph_probs[2] + alph_probs[3], n_probs['b']);
+    EXPECT_EQ(1.0L, n_probs['N']);
+    EXPECT_EQ(0.0L, n_probs['X']);
+}
+
+// A character has a code if it stands for nucleotides, a quarter in n_probs for each of
+// them, and the same nucleotides as all characters with its code.
+TEST(SequenceTest, NucleotideSetsAgreeWithTheOtherTables) {
+    for (size_t c = 0; c < n_sets.size(); ++c) {
+        const std::string &set = n_sets[c];
+        EXPECT_EQ(seq_ntext_table[c] < alph_size_ext, !set.empty()) << "character " << c;
+        EXPECT_EQ(n_probs[c] * alph_size, set.size()) << "character " << c;
+        EXPECT_TRUE(std::ranges::includes(alph, set)) << "character " << c;
+        if (!set.empty()) {
+            EXPECT_EQ(n_sets[static_cast<unsigned char>(alph_ext[seq_ntext_table[c]])], set) << "character " << c;
+        }
+    }
 }
 
 // ------------------------------------------------------------------ reader --
@@ -586,4 +626,139 @@ TEST(ChainScoreModelTest, InvPenaltyIsMinusTwiceTheScore) {
     EXPECT_EQ(model.inv_open_s * -2, model.get_inv_penalty(0, true));
     EXPECT_EQ(model.get_inv_penalty(0, true), model.get_inv_penalty(100, true));
     EXPECT_EQ(0, model.get_inv_penalty(100, false));
+}
+
+// ----------------------------------------------------------------- kernels --
+
+// The kernel of a context: the probability that two bases drawn after it are the same
+// one. A base that is n of the k bases of the context has (1/4 + n) / (1 + k).
+static long double get_kernel(std::string_view context) {
+    return kernels_kmer[context.size()][init_kmer(context)];
+}
+
+TEST(KernelTest, EmptyContextIsUniform) {
+    EXPECT_NEAR(1.0L / 4, get_kernel(""), 1e-15L);
+}
+
+TEST(KernelTest, BaseOfTheContextIsMoreLikely) {
+    // A has 5/8, and the others 1/8 each
+    EXPECT_NEAR(28.0L / 64, get_kernel("A"), 1e-15L);
+
+    // A has 13/16, and the others 1/16 each
+    EXPECT_NEAR(172.0L / 256, get_kernel("AAA"), 1e-15L);
+}
+
+TEST(KernelTest, OrderOfTheContextDoesNotMatter) {
+    // A, C and G have 5/16 each, and T has 1/16
+    EXPECT_NEAR(76.0L / 256, get_kernel("ACG"), 1e-15L);
+    EXPECT_NEAR(get_kernel("ACG"), get_kernel("GCA"), 1e-15L);
+}
+
+// The match penalty of the chain score model is for a kernel of 1 / alph_size at
+// least, see b in ChainScoreModel: with less, it is negative. Each of the nucleotides
+// has a probability after any context, also one with other characters, and the four add
+// up to 1, so the kernel is never less.
+TEST(KernelTest, NoContextIsBelowUniform) {
+    std::vector<std::string> contexts{ "" };
+    for (size_t begin = 0; begin < contexts.size(); ++begin) {
+        const std::string context = contexts[begin];
+        EXPECT_GE(get_kernel(context) * alph_size, 1.0L - 1e-15L) << "context " << context;
+        EXPECT_LE(get_kernel(context), 1.0L + 1e-15L) << "context " << context;
+        if (context.size() < entropy_k) {
+            for (char c : alph_ext) {
+                contexts.emplace_back(context + c);
+            }
+        }
+    }
+
+    EXPECT_EQ(1u + 15 + 15 * 15 + 15 * 15 * 15, contexts.size());
+}
+
+// A k-mer with a character that stands for more than one nucleotide has the sum of the
+// k-mers that it stands for.
+TEST(KernelTest, UncertainKmerHasTheSumOverItsNucleotides) {
+    auto get_prob = [](std::string_view kmer) {
+        return std::exp2(l2probs_kmer[kmer.size()][init_kmer(kmer)].first);
+    };
+
+    EXPECT_NEAR(get_prob("AA") + get_prob("AG"), get_prob("AR"), 1e-15L);
+    EXPECT_NEAR(get_prob("AA") + get_prob("AG") + get_prob("GA") + get_prob("GG"), get_prob("RR"), 1e-15L);
+    EXPECT_NEAR(1.0L, get_prob("N"), 1e-15L);
+    EXPECT_NEAR(1.0L, get_prob("NNNN"), 1e-15L);
+
+    // only a k-mer of nucleotides is marked as one
+    EXPECT_TRUE(l2probs_kmer[2][init_kmer("AG")].second);
+    EXPECT_FALSE(l2probs_kmer[2][init_kmer("AR")].second);
+}
+
+// An N can be any nucleotide, so a context has the same kernel with it as without it.
+TEST(KernelTest, NInTheContextTellsNothing) {
+    EXPECT_NEAR(get_kernel(""), get_kernel("N"), 1e-15L);
+    EXPECT_NEAR(get_kernel("A"), get_kernel("AN"), 1e-15L);
+    EXPECT_NEAR(get_kernel("A"), get_kernel("NAN"), 1e-15L);
+    EXPECT_NEAR(get_kernel("AC"), get_kernel("ANC"), 1e-15L);
+}
+
+TEST(KernelTest, UncertainBaseOfTheContextIsEachOfItsNucleotides) {
+    // after R, which is A or G, these have 3/8 each, and C and T have 1/8 each
+    EXPECT_NEAR(20.0L / 64, get_kernel("R"), 1e-15L);
+
+    // After AR, the R is an A with 5/6, so A has 25/36, G has 5/36, and C and T have
+    // 3/36 each
+    EXPECT_NEAR(668.0L / 1296, get_kernel("AR"), 1e-15L);
+}
+
+TEST(KernelTest, L2KernelIsOfTheBasesBeforeEachBase) {
+    std::vector<long double> l2kernels;
+    call_kmer_l2kernels("CAAAG", entropy_k, [&](kmer_t, long double l2kernel) {
+        l2kernels.emplace_back(l2kernel);
+    });
+
+    // of the last entropy_k bases at most
+    ASSERT_EQ(3u, entropy_k);
+    ASSERT_EQ(5u, l2kernels.size());
+    EXPECT_NEAR(std::log2(get_kernel("")), l2kernels[0], 1e-15L);
+    EXPECT_NEAR(std::log2(get_kernel("C")), l2kernels[1], 1e-15L);
+    EXPECT_NEAR(std::log2(get_kernel("CA")), l2kernels[2], 1e-15L);
+    EXPECT_NEAR(std::log2(get_kernel("CAA")), l2kernels[3], 1e-15L);
+    EXPECT_NEAR(std::log2(get_kernel("AAA")), l2kernels[4], 1e-15L);
+}
+
+TEST(KernelTest, SeqIndexSumsTheL2KernelsOfARange) {
+    const std::string seq = "CAAAG";
+    SeqIndex idx(seq);
+
+    EXPECT_EQ(0.0L, idx.get_l2prob(2, 2));
+    EXPECT_NEAR(std::log2(get_kernel("C")) + std::log2(get_kernel("CA")), idx.get_l2prob(1, 3), 1e-15L);
+    EXPECT_EQ(idx.get_l2prob(1, 3), idx.get_l2prob(std::string_view(seq).substr(1, 2)));
+    EXPECT_NEAR(idx.get_l2prob(0, 2) + idx.get_l2prob(2, 5), idx.get_l2prob(), 1e-15L);
+    EXPECT_EQ(-idx.get_l2prob(), idx.get_entropy());
+}
+
+// A context with an N had no kernel, so all sums after the first N of a sequence were
+// not finite.
+TEST(KernelTest, SeqIndexIsFiniteAfterAnN) {
+    const std::string seq = "ACNGT";
+    SeqIndex idx(seq);
+
+    for (long double prefix : idx.prefix_l2kernels) {
+        EXPECT_TRUE(std::isfinite(prefix));
+    }
+
+    EXPECT_NEAR(std::log2(get_kernel("ACN")) + std::log2(get_kernel("CNG")), idx.get_l2prob(3, 5), 1e-15L);
+}
+
+// What a match and a mismatch are expected to have after the contexts of a length.
+// With one base, all contexts have the same kernel, and after two different ones, the
+// next base is the same with 2 * 5/8 * 1/8 + 2 * 1/8 * 1/8.
+TEST(KernelTest, ExpectedEntropiesOfContextsOfOneBase) {
+    EXPECT_NEAR(-std::log2(get_kernel("A")), exp_entropy_kmer[1].first, 1e-15L);
+    EXPECT_NEAR(-std::log2(13.0L / 16), exp_entropy_kmer[1].second, 1e-15L);
+}
+
+TEST(KernelTest, SeqIndexScoresAreOfTheLongestContext) {
+    EXPECT_EQ(exp_entropy_kmer[entropy_k].first, SeqIndex::get_match_score());
+    EXPECT_EQ(exp_entropy_kmer[entropy_k].second, SeqIndex::get_mismatch_score());
+    EXPECT_GT(SeqIndex::get_match_score(), 0.0L);
+    EXPECT_GT(SeqIndex::get_mismatch_score(), 0.0L);
 }
