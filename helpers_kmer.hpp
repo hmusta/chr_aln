@@ -43,7 +43,7 @@ inline void call_kmers(std::string_view str,
     }
 }
 
-template <bool ext = true>
+template <bool ext = false>
 inline void call_successors(kmer_t prev_kmer,
                             const std::function<void(kmer_t, unsigned char, size_t)> &callback) {
     prev_kmer <<= bits_per_char;
@@ -55,7 +55,7 @@ inline void call_successors(kmer_t prev_kmer,
     }
 }
 
-template <bool ext = true>
+template <bool ext = false>
 inline void generate_kmers(size_t max_k,
                            const std::function<void(kmer_t, size_t, kmer_t, unsigned char, size_t, const std::vector<size_t>&)> &callback) {
     size_t max_e = ext ? alph_size_ext : alph_size;
