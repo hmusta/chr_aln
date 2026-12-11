@@ -93,9 +93,6 @@ static LogGapScores fit_log_gap_scores(long double e_s, long double e_i, long do
     assert(e >= e_i);
     assert(e_i >= e_s);
 
-    if (verbose)
-        std::cout << "sub rate: " << e_s << " sub+short indel: " << e_i << " error: " << e << " L_s: " << L << std::endl;
-
     long double r_short = (odds(e_i) - odds(e_s)) / (odds(e) - odds(e_s));
     assert(r_short >= 0.0);
     assert(r_short <= 1.0);
@@ -228,8 +225,15 @@ ChainScoreModel ChainScoreModel::get_connection_score_model(long double e_s,
     long double e_p = rho * e / (1.0L + (rho - 1.0L) * e);
 
     if (verbose) {
-        std::cerr << "e_s: " << e_s << "\te_i: " << e_i << "\te: " << e << "\tL: " << long_indel_cutoff << "\t->\t"
-                << "e_s': " << e_s_p << "\te_i': " << e_i_p << "\te': " << e_p
+        std::cerr << "Input model"
+                  << "\n\tsubstitution rate: " << e_s
+                  << "\n\tmutation rate (no long): " << e_i
+                  << "\n\toverall mutation rate: " << e
+                  << "\n\tL: " << long_indel_cutoff
+                  << "\n->\nConnection model"
+                  << "\n\tsubstitution rate: " << e_s_p
+                  << "\n\tmutation rate (no long): " << e_i_p
+                  << "\n\toverall mutation rate: " << e_p
                 << std::endl;
     }
 

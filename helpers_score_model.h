@@ -229,10 +229,10 @@ inline std::ostream& operator<<(std::ostream& out, const ScoreModel &model) {
         << ",IE: " << static_cast<double>(model.inv_ext_s) / model.inv_div_factor
         << "\nPenalties"
         << "\tM: " << 0 << "\tX: " << model.mismatch_p
-        << "\tO1: " << model.gap_open_p << "\tE1: " << model.gap_ext_p
-        << "\tO2: " << model.gap_open2_p << "\tE2: " << model.gap_ext2_p
-        << "\tIO: " << model.inv_open_p << "\tIE: " << model.inv_ext_p
-        << "\tMaxPenaltyJump: " << model.max_pen
+        << "\tO1: " << model.gap_open_p << ",E1: " << model.gap_ext_p
+        << "\tO2: " << model.gap_open2_p << ",E2: " << model.gap_ext2_p
+        << "\tIO: " << model.inv_open_p << ",IE: " << model.inv_ext_p
+        << "\n\t\tMaxPenaltyJump: " << model.max_pen
         << "\tGapModelSwitchLen: " << model.gap_switch
         << "\tGapModelSwitchPen: " << model.penalty_diff;
     return out;

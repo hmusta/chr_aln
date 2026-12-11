@@ -47,7 +47,8 @@ int main(int argc, char** argv) {
     std::cout << "\n" << chain_score_model << "\n";
 
     ScoreModel score_model = chain_score_model.get_connection_score_model(
-        substitution_rate, mutation_rate_no_long, mutation_rate, long_indel_cutoff
+        substitution_rate, mutation_rate_no_long, mutation_rate, long_indel_cutoff,
+        verbose
     ).get_score_model();
 
     std::cout << score_model << "\n" << std::endl;
