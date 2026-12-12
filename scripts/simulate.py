@@ -50,7 +50,7 @@ counts = np.array([[(index // radix**c) % radix for c in range(len(pc.alph))] fo
 # the runs: random sequence of each GC content and length, in flank random bases on each
 # side, with all four nucleotides as likely, num_trials times
 run_gcs = (0, 10, 40)
-run_lens = (2, 4, 8, 16, 32, 64, 128)
+run_lens = (1, 2, 4, 8, 16, 32, 64, 128)
 flank = 64
 num_trials = 2000
 
