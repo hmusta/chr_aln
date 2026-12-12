@@ -24,8 +24,8 @@ struct SeqIndex {
             std::cerr << "Done indexing!" << std::endl;
     }
 
-    static long double get_match_score() { return exp_entropy_kmer[entropy_k].first; }
-    static long double get_mismatch_score() { return exp_entropy_kmer[entropy_k].second; }
+    static long double get_match_score() { return get_kmer_entropies().exp_entropies[entropy_k].first; }
+    static long double get_mismatch_score() { return get_kmer_entropies().exp_entropies[entropy_k].second; }
 
     long double get_l2prob(size_t begin = 0,
                            size_t end = std::numeric_limits<size_t>::max()) const {

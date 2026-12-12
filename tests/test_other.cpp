@@ -2,6 +2,7 @@
 
 #include "chaining_score_model.h"
 #include "helpers.hpp"
+#include "helpers_kmer_prob.h"
 
 #include <algorithm>
 #include <cmath>
@@ -635,7 +636,7 @@ TEST(ChainScoreModelTest, InvPenaltyIsMinusTwiceTheScore) {
 // one. A base that is n of the k bases of the context has
 // (alpha / alph_size + n) / (alpha + k).
 static long double get_kernel(std::string_view context) {
-    return kernels_kmer[context.size()][init_kmer(context)];
+    return get_kmer_entropies().kernels[context.size()][init_kmer(context)];
 }
 
 // the probability of a base that is n of the k bases of a context
@@ -700,7 +701,9 @@ TEST(KernelTest, NoContextIsBelowUniform) {
 // A k-mer with a character that stands for more than one nucleotide has the sum of the
 // k-mers that it stands for.
 TEST(KernelTest, UncertainKmerHasTheSumOverItsNucleotides) {
-    auto get_prob = [](std::string_view kmer) {
+    // up to the longest k-mer below
+    const auto l2probs_kmer = get_l2probs_kmer(4, alpha);
+    auto get_prob = [&](std::string_view kmer) {
         return std::exp2(l2probs_kmer[kmer.size()][init_kmer(kmer)].first);
     };
 
@@ -795,13 +798,13 @@ TEST(KernelTest, ExpectedEntropiesOfContextsOfOneBase) {
     long double one = get_base_prob(1, 1);
     long double none = get_base_prob(0, 1);
     long double same = 2 * one * none + (alph_size - 2) * none * none;
-    EXPECT_NEAR(-std::log2(get_kernel("A")), exp_entropy_kmer[1].first, kernel_tol);
-    EXPECT_NEAR(-std::log2(1 - same), exp_entropy_kmer[1].second, kernel_tol);
+    EXPECT_NEAR(-std::log2(get_kernel("A")), get_kmer_entropies().exp_entropies[1].first, kernel_tol);
+    EXPECT_NEAR(-std::log2(1 - same), get_kmer_entropies().exp_entropies[1].second, kernel_tol);
 }
 
 TEST(KernelTest, SeqIndexScoresAreOfTheLongestContext) {
-    EXPECT_EQ(exp_entropy_kmer[entropy_k].first, SeqIndex::get_match_score());
-    EXPECT_EQ(exp_entropy_kmer[entropy_k].second, SeqIndex::get_mismatch_score());
+    EXPECT_EQ(get_kmer_entropies().exp_entropies[entropy_k].first, SeqIndex::get_match_score());
+    EXPECT_EQ(get_kmer_entropies().exp_entropies[entropy_k].second, SeqIndex::get_mismatch_score());
     EXPECT_GT(SeqIndex::get_match_score(), 0.0L);
     EXPECT_GT(SeqIndex::get_mismatch_score(), 0.0L);
 }
