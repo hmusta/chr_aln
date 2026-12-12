@@ -1,6 +1,7 @@
 import math
 
 import matplotlib.pyplot as plt
+import matplotlib.ticker as ticker
 import numpy as np
 
 import plot_complexity as pc
@@ -99,8 +100,17 @@ if __name__ == "__main__":
                     label=f"context of {context_len}")
 
         ax.set_title(f"run of GC content {gc}%")
-        ax.set_xscale("log", base=2)
-        ax.set_xticks(run_lens, [str(n) for n in run_lens])
+        # a log scale with the usual ticks: 10 and 100, and the minor ones at each of their
+        # multiples between them, which get closer together as they go
+        ax.set_xscale("log")
+        ax.xaxis.set_major_locator(ticker.LogLocator(base=10))
+        ax.xaxis.set_major_formatter(ticker.FuncFormatter(lambda x, _: f"{x:g}"))
+        ax.xaxis.set_minor_locator(ticker.LogLocator(base=10, subs=range(2, 10)))
+        ax.xaxis.set_minor_formatter(ticker.NullFormatter())
+        # from 1, so that the first decade is there in full
+        ax.set_xlim(left=1)
+        ax.tick_params(axis="x", which="major", length=7)
+        ax.tick_params(axis="x", which="minor", length=4)
         ax.set_xlabel("length of the run (bases)")
         ax.set_ylim(0, 1.05)
         ax.grid(color="#e6e6e6", linewidth=0.8)
