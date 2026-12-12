@@ -67,6 +67,9 @@ add_library(libchraln
     wfa_switch.cpp
     repeat_aligner.cpp
     chaining.cpp
+    chaining_score_model.cpp
+    chaining_seqs.cpp
+    chaining_utils.cpp
 )
 target_compile_options(libchraln PRIVATE -Werror)
 target_compile_features(libchraln PRIVATE cxx_std_20)
@@ -123,6 +126,8 @@ add_executable(unit_tests
     tests/test_wfa.cpp
     tests/test_chaining.cpp
     tests/test_seeding.cpp
+    tests/test_cigar.cpp
+    tests/test_other.cpp
 )
 
 target_compile_options(unit_tests PRIVATE -Werror)
@@ -136,3 +141,24 @@ target_link_libraries(unit_tests
 
 include(GoogleTest)
 gtest_discover_tests(unit_tests)
+
+message(STATUS "Setting up Google Benchmark")
+set(BENCHMARK_ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+set(BENCHMARK_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+# the compile options above are for all targets, and the library does not build with
+# all of their warnings as errors
+set(BENCHMARK_ENABLE_WERROR OFF CACHE BOOL "" FORCE)
+add_subdirectory(benchmark)
+
+add_executable(benchmarks
+    tests/benchmark_chaining.cpp
+)
+
+target_compile_options(benchmarks PRIVATE -Werror)
+target_compile_features(benchmarks PRIVATE cxx_std_20)
+target_include_directories(benchmarks PRIVATE ${CMAKE_SOURCE_DIR})
+
+target_link_libraries(benchmarks
+    benchmark::benchmark_main
+    libchraln
+)
