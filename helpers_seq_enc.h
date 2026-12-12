@@ -31,9 +31,19 @@ inline const std::array<long double, 256> n_probs = []() {
     return probs;
 }();
 
-static constexpr size_t entropy_k = 3;
-static constexpr long double alpha = 1;
-static const std::vector<std::vector<std::pair<long double, bool>>> l2probs_kmer = []() {
+// the bases before a base that its kernel is of: a longer context tells a long run of low
+// complexity apart from random sequence better, and a shorter one a short run, with 5 and
+// 7 the best for a run of 16 (scripts/context_locality.py). The tables below grow 16-fold
+// with each base more, so 6 or more would not fit
+static constexpr size_t entropy_k = 5;
+// the pseudocount of the alphabet, with which the entropy per base of a random sequence
+// over GC contents from 0% to 50% is the closest to that of Kmask, which is the Shannon
+// entropy of the 3-mer spectrum of a 31-mer, each over its value at GC content 50%
+// (scripts/plot_alpha_kmask.py)
+static constexpr long double alpha = 0.884;
+// The tables below are inline, so that there is one of each in a program, and not one for
+// each file that has this header: they are made when it starts, and they are large
+inline const std::vector<std::vector<std::pair<long double, bool>>> l2probs_kmer = []() {
     std::vector<std::vector<std::pair<long double, bool>>> l2probs(entropy_k + 2);
     size_t nkmers = 1;
     for (size_t k = 0; k < l2probs.size(); ++k) {
@@ -113,7 +123,7 @@ static const std::vector<std::vector<std::pair<long double, bool>>> l2probs_kmer
     return l2probs;
 }();
 
-static const std::vector<std::vector<long double>> kernels_kmer = []() {
+inline const std::vector<std::vector<long double>> kernels_kmer = []() {
     std::vector<std::vector<long double>> kernels(entropy_k + 1);
     size_t nkmers = 1;
     for (size_t k = 0; k < kernels.size(); ++k) {
@@ -121,7 +131,7 @@ static const std::vector<std::vector<long double>> kernels_kmer = []() {
         nkmers <<= bits_per_char;
     }
 
-    generate_kmers<true>(kernels.size(), [&](kmer_t prev_kmer, size_t cur_k, kmer_t cur_kmer, unsigned char, size_t e, const auto &) {
+    generate_kmers<true>(kernels.size(), [&](kmer_t prev_kmer, size_t cur_k, kmer_t cur_kmer, unsigned char c, size_t e, const auto &cur_counts) {
         if (e >= alph_size)
             return;
 
@@ -136,7 +146,16 @@ static const std::vector<std::vector<long double>> kernels_kmer = []() {
 
         assert(prev_k < kernels.size());
         assert(prev_kmer < kernels[prev_k].size());
-        long double entry = std::exp2((l2prob - prev_l2prob) * 2);
+
+        // The probability of the nucleotide after the context. After nucleotides, it is
+        // the one of l2probs_kmer, but not from the logarithms: those are off by a few
+        // epsilons when alpha is not a power of 2, and then the kernel can be under its
+        // least, 1 / alph_size. A context with other characters is the sum of the ones
+        // that it stands for, which only the logarithms have
+        long double prob = prev_notext
+            ? (alpha * n_probs[c] + static_cast<long double>(cur_counts[e] - 1)) / (alpha + prev_k)
+            : std::exp2(l2prob - prev_l2prob);
+        long double entry = prob * prob;
         assert(std::isfinite(entry));
 
         assert(std::isfinite(kernels[prev_k][prev_kmer]));
@@ -144,12 +163,36 @@ static const std::vector<std::vector<long double>> kernels_kmer = []() {
         assert(std::isfinite(kernels[prev_k][prev_kmer]));
     });
 
+    // The probabilities after a context add up to 1, so the sum of their squares, the
+    // kernel, is at least 1 / alph_size, and with less the match penalty would be
+    // negative (see b in ChainScoreModel). After nucleotides, the probabilities are
+    // computed directly, and the kernel is never less. A context with other characters
+    // has a mixture of the contexts that it stands for, from sums of their probabilities,
+    // which only the logarithms have. When alpha is not a power of 2, these are off by a
+    // few epsilons, so a kernel that is exactly 1 / alph_size, as after N or SW, can come
+    // out that much less. It is put back up to 1 / alph_size, which only takes off the
+    // rounding
+    const long double least_kernel = 1.0L / alph_size;
+    for (size_t k = 0; k < kernels.size(); ++k) {
+        for (kmer_t kmer = 0; kmer < kernels[k].size(); ++kmer) {
+            // a k-mer with a code that no character has is not a context
+            if (!std::isfinite(l2probs_kmer[k][kmer].first))
+                continue;
+
+            assert(!l2probs_kmer[k][kmer].second || kernels[k][kmer] >= least_kernel);
+
+            // more than rounding would be a mistake in the probabilities
+            assert(kernels[k][kmer] >= least_kernel * (1.0L - 1e-12L));
+
+            kernels[k][kmer] = std::max(kernels[k][kmer], least_kernel);
+        }
+    }
+
     #ifndef NDEBUG
     for (size_t k = 0; k < kernels.size(); ++k) {
         for (kmer_t kmer = 0; kmer < kernels[k].size(); ++kmer) {
             assert(kernels[k][kmer] >= 0.0);
             assert(kernels[k][kmer] <= 1.0);
-            assert(!l2probs_kmer[k][kmer].second || kernels[k][kmer] * alph_size >= 1.0);
         }
     }
     #endif
@@ -157,7 +200,7 @@ static const std::vector<std::vector<long double>> kernels_kmer = []() {
     return kernels;
 }();
 
-static const std::vector<std::pair<long double, long double>> exp_entropy_kmer = []() {
+inline const std::vector<std::pair<long double, long double>> exp_entropy_kmer = []() {
     std::vector<std::pair<long double, long double>> exp_entropies;
     exp_entropies.reserve(entropy_k + 1);
 

@@ -66,8 +66,7 @@ polylog_and_partial(long double z, long double q, size_t l_s,
     li_part = li - li_part_sub;
     dli_part = dli - dli_part_sub;
 
-    long double mean = dli / li;
-    assert(mean > 0.0);
+    assert(dli / li > 0.0);
 
     dli /= q;
     dli_part /= q;

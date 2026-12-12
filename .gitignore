@@ -77,3 +77,6 @@ scripts/compute_edit_distance
 scripts/syri_to_cigar
 scripts/bigbed_to_cigar
 scripts/cigar_inversions
+scripts/*.pdf
+scripts/*.svg
+scripts/*.pkl

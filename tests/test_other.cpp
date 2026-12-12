@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -631,38 +632,56 @@ TEST(ChainScoreModelTest, InvPenaltyIsMinusTwiceTheScore) {
 // ----------------------------------------------------------------- kernels --
 
 // The kernel of a context: the probability that two bases drawn after it are the same
-// one. A base that is n of the k bases of the context has (1/4 + n) / (1 + k).
+// one. A base that is n of the k bases of the context has
+// (alpha / alph_size + n) / (alpha + k).
 static long double get_kernel(std::string_view context) {
     return kernels_kmer[context.size()][init_kmer(context)];
 }
 
+// the probability of a base that is n of the k bases of a context
+static long double get_base_prob(long double n, size_t k) {
+    return (alpha / alph_size + n) / (alpha + k);
+}
+
+// The kernels come from the logarithms of the probabilities, so with an alpha that is
+// not a power of 2 they are off by a few epsilons
+static constexpr long double kernel_tol = 64 * std::numeric_limits<long double>::epsilon();
+
 TEST(KernelTest, EmptyContextIsUniform) {
-    EXPECT_NEAR(1.0L / 4, get_kernel(""), 1e-15L);
+    EXPECT_NEAR(1.0L / alph_size, get_kernel(""), 1e-15L);
 }
 
 TEST(KernelTest, BaseOfTheContextIsMoreLikely) {
-    // A has 5/8, and the others 1/8 each
-    EXPECT_NEAR(28.0L / 64, get_kernel("A"), 1e-15L);
+    // A is the one base of the context, and the others are none of it
+    long double a = get_base_prob(1, 1);
+    long double other = get_base_prob(0, 1);
+    EXPECT_NEAR(a * a + (alph_size - 1) * other * other, get_kernel("A"), kernel_tol);
+    EXPECT_GT(get_kernel("A"), get_kernel(""));
 
-    // A has 13/16, and the others 1/16 each
-    EXPECT_NEAR(172.0L / 256, get_kernel("AAA"), 1e-15L);
+    // A is all three
+    a = get_base_prob(3, 3);
+    other = get_base_prob(0, 3);
+    EXPECT_NEAR(a * a + (alph_size - 1) * other * other, get_kernel("AAA"), kernel_tol);
+    EXPECT_GT(get_kernel("AAA"), get_kernel("A"));
 }
 
 TEST(KernelTest, OrderOfTheContextDoesNotMatter) {
-    // A, C and G have 5/16 each, and T has 1/16
-    EXPECT_NEAR(76.0L / 256, get_kernel("ACG"), 1e-15L);
-    EXPECT_NEAR(get_kernel("ACG"), get_kernel("GCA"), 1e-15L);
+    // A, C and G are one of the three each, and T is none
+    long double one = get_base_prob(1, 3);
+    long double none = get_base_prob(0, 3);
+    EXPECT_NEAR(3 * one * one + (alph_size - 3) * none * none, get_kernel("ACG"), kernel_tol);
+    EXPECT_NEAR(get_kernel("ACG"), get_kernel("GCA"), kernel_tol);
 }
 
 // The match penalty of the chain score model is for a kernel of 1 / alph_size at
 // least, see b in ChainScoreModel: with less, it is negative. Each of the nucleotides
-// has a probability after any context, also one with other characters, and the four add
-// up to 1, so the kernel is never less.
+// has a probability after any context, also one with other characters, and the alph_size
+// of them add up to 1, so the kernel is never less.
 TEST(KernelTest, NoContextIsBelowUniform) {
     std::vector<std::string> contexts{ "" };
     for (size_t begin = 0; begin < contexts.size(); ++begin) {
         const std::string context = contexts[begin];
-        EXPECT_GE(get_kernel(context) * alph_size, 1.0L - 1e-15L) << "context " << context;
+        EXPECT_GE(get_kernel(context), 1.0L / alph_size) << "context " << context;
         EXPECT_LE(get_kernel(context), 1.0L + 1e-15L) << "context " << context;
         if (context.size() < entropy_k) {
             for (char c : alph_ext) {
@@ -671,7 +690,11 @@ TEST(KernelTest, NoContextIsBelowUniform) {
         }
     }
 
-    EXPECT_EQ(1u + 15 + 15 * 15 + 15 * 15 * 15, contexts.size());
+    size_t num_contexts = 0;
+    for (size_t k = 0, num_of_k = 1; k <= entropy_k; ++k, num_of_k *= alph_size_ext) {
+        num_contexts += num_of_k;
+    }
+    EXPECT_EQ(num_contexts, contexts.size());
 }
 
 // A k-mer with a character that stands for more than one nucleotide has the sum of the
@@ -700,28 +723,37 @@ TEST(KernelTest, NInTheContextTellsNothing) {
 }
 
 TEST(KernelTest, UncertainBaseOfTheContextIsEachOfItsNucleotides) {
-    // after R, which is A or G, these have 3/8 each, and C and T have 1/8 each
-    EXPECT_NEAR(20.0L / 64, get_kernel("R"), 1e-15L);
+    // After R, which is A or G as likely, A and G are half of the context each, and C
+    // and T are none of it
+    long double half = get_base_prob(0.5L, 1);
+    long double none = get_base_prob(0, 1);
+    EXPECT_NEAR(2 * half * half + (alph_size - 2) * none * none, get_kernel("R"), kernel_tol);
 
-    // After AR, the R is an A with 5/6, so A has 25/36, G has 5/36, and C and T have
-    // 3/36 each
-    EXPECT_NEAR(668.0L / 1296, get_kernel("AR"), 1e-15L);
+    // After AR, the R is the A that A is likely to be followed by, or a G
+    long double r_is_a = get_base_prob(1, 1) / (get_base_prob(1, 1) + get_base_prob(0, 1));
+    long double a = r_is_a * get_base_prob(2, 2) + (1 - r_is_a) * get_base_prob(1, 2);
+    long double g = r_is_a * get_base_prob(0, 2) + (1 - r_is_a) * get_base_prob(1, 2);
+    none = get_base_prob(0, 2);
+    EXPECT_NEAR(a * a + g * g + (alph_size - 2) * none * none, get_kernel("AR"), kernel_tol);
 }
 
 TEST(KernelTest, L2KernelIsOfTheBasesBeforeEachBase) {
+    // longer than a context, so that the last ones have entropy_k bases before them
+    const std::string seq = std::string("CAAAGTTCAG").substr(0, entropy_k + 3);
+    ASSERT_EQ(entropy_k + 3, seq.size());
+
     std::vector<long double> l2kernels;
-    call_kmer_l2kernels("CAAAG", entropy_k, [&](kmer_t, long double l2kernel) {
+    call_kmer_l2kernels(seq, entropy_k, [&](kmer_t, long double l2kernel) {
         l2kernels.emplace_back(l2kernel);
     });
 
     // of the last entropy_k bases at most
-    ASSERT_EQ(3u, entropy_k);
-    ASSERT_EQ(5u, l2kernels.size());
-    EXPECT_NEAR(std::log2(get_kernel("")), l2kernels[0], 1e-15L);
-    EXPECT_NEAR(std::log2(get_kernel("C")), l2kernels[1], 1e-15L);
-    EXPECT_NEAR(std::log2(get_kernel("CA")), l2kernels[2], 1e-15L);
-    EXPECT_NEAR(std::log2(get_kernel("CAA")), l2kernels[3], 1e-15L);
-    EXPECT_NEAR(std::log2(get_kernel("AAA")), l2kernels[4], 1e-15L);
+    ASSERT_EQ(seq.size(), l2kernels.size());
+    for (size_t i = 0; i < seq.size(); ++i) {
+        size_t begin = i > entropy_k ? i - entropy_k : 0;
+        EXPECT_NEAR(std::log2(get_kernel(std::string_view(seq).substr(begin, i - begin))), l2kernels[i], 1e-15L)
+            << "base " << i;
+    }
 }
 
 TEST(KernelTest, SeqIndexSumsTheL2KernelsOfARange) {
@@ -745,15 +777,26 @@ TEST(KernelTest, SeqIndexIsFiniteAfterAnN) {
         EXPECT_TRUE(std::isfinite(prefix));
     }
 
-    EXPECT_NEAR(std::log2(get_kernel("ACN")) + std::log2(get_kernel("CNG")), idx.get_l2prob(3, 5), 1e-15L);
+    // the bases after the N, each with the entropy_k bases before it at most
+    long double l2kernels = 0.0L;
+    for (size_t i = 3; i < seq.size(); ++i) {
+        size_t begin = i > entropy_k ? i - entropy_k : 0;
+        l2kernels += std::log2(get_kernel(std::string_view(seq).substr(begin, i - begin)));
+    }
+
+    EXPECT_NEAR(l2kernels, idx.get_l2prob(3, 5), 1e-15L);
 }
 
 // What a match and a mismatch are expected to have after the contexts of a length.
 // With one base, all contexts have the same kernel, and after two different ones, the
-// next base is the same with 2 * 5/8 * 1/8 + 2 * 1/8 * 1/8.
+// next bases are the same if they are the base of one context and not of the other,
+// for two of the nucleotides, or of neither, for the others.
 TEST(KernelTest, ExpectedEntropiesOfContextsOfOneBase) {
-    EXPECT_NEAR(-std::log2(get_kernel("A")), exp_entropy_kmer[1].first, 1e-15L);
-    EXPECT_NEAR(-std::log2(13.0L / 16), exp_entropy_kmer[1].second, 1e-15L);
+    long double one = get_base_prob(1, 1);
+    long double none = get_base_prob(0, 1);
+    long double same = 2 * one * none + (alph_size - 2) * none * none;
+    EXPECT_NEAR(-std::log2(get_kernel("A")), exp_entropy_kmer[1].first, kernel_tol);
+    EXPECT_NEAR(-std::log2(1 - same), exp_entropy_kmer[1].second, kernel_tol);
 }
 
 TEST(KernelTest, SeqIndexScoresAreOfTheLongestContext) {
